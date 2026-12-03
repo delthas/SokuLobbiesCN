@@ -1,0 +1,21 @@
+[Unit]
+Description=SokuLobbies native spectator UDP core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+RuntimeDirectory=soku-spectator-core
+RuntimeDirectoryMode=0700
+EnvironmentFile=/etc/soku-spectator.env
+ExecStart=/opt/soku-spectator-hub/SokuSpectatorCore --ipc /run/soku-spectator-core/core.sock --public-ip ${PUBLIC_IP} --first-port 5000 --last-port 5999
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

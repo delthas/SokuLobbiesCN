@@ -1,0 +1,21 @@
+[Unit]
+Description=Private Soku UDP relay on port 10800
+After=network-online.target danted.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nobody
+Group=nogroup
+WorkingDirectory=/opt/soku-udp-proxy
+ExecStart=/usr/bin/python3 -u /opt/soku-udp-proxy/udp_relay_server.py --bind 10.0.8.10 --dante-ip 10.0.8.10 --port 10800
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+[Unit]
+Description=SokuLobbies native spectator hostlist and Konni publisher
+Requires=soku-spectator-core.service
+After=soku-spectator-core.service network-online.target
+
+[Service]
+Type=simple
+User=nobody
+EnvironmentFile=/etc/soku-spectator.env
+StateDirectory=soku-spectator
+ExecStart=/usr/bin/python3 -u /opt/soku-spectator-hub/spectator_native_control.py --ipc /run/soku-spectator-core/core.sock --public-ip ${PUBLIC_IP} --http-port 5500 --control-port 18081 --publish-konni --state-file /var/lib/soku-spectator/state.sqlite3
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

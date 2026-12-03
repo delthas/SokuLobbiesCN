@@ -7,6 +7,7 @@ HELLO/REDIRECT addresses used during hole punching.
 """
 
 import argparse
+import urllib.request
 import hmac
 import ipaddress
 import json
@@ -30,8 +31,10 @@ MAX_PACKET = 4096
 MAX_ROUTES_PER_GAME = 8
 HANDSHAKE_TIMEOUT = 5
 IPV6_FALLBACK_DELAY = 2
-HELLO_FALLBACK_DELAY = 0.75
-MAX_MAP_HOPS = 3
+HELLO_FALLBACK_DELAY = 1.5
+# An IPv6Map match can hand the session on more than once before it reaches the
+# node that serves it (measured: eight announcements in one probe).
+MAX_MAP_HOPS = 6
 IPV6MAP_ANNOUNCE = 0x36
 IPV6MAP_ANNOUNCE_HOP = 0x05
 HOST_GAME = 0x0D
@@ -39,19 +42,114 @@ GAME_MATCH = 0x04
 GAME_REPLAY_REQUEST = 0x0B
 CLIENT_GAME = 0x0E
 INIT_REQUEST = 0x05
+HELLO = 0x01
 OLLEH = 0x03
 REDIRECT = 0x08
 INIT_SUCCESS = 0x06
+INIT_ERROR = 0x07
 QUIT = 0x0B
-PROBE_COOLDOWN = 20
-PROBE_FAST_ATTEMPTS = 3
-PROBE_SLOW_COOLDOWN = 90
-HIDE_AFTER_FAILURES = 3
+# Probing has exactly one purpose: read the two characters of a match, once.
+# They cannot change while the match runs, so a match that has them is never
+# probed again, and a match that was probed already is left alone as well - each
+# session costs the host (and the public forwarding service in front of it) its
+# only spectator slot, which is the slot a real client needs.
+# One session at a time: a real client is a single spectator, and the relays the
+# matches sit behind see every session as a new peer. Two concurrent sessions
+# from this one address made the service look like a swarm of clients and
+# disturbed the public forwarding services, which is what the players noticed.
+PROBE_WORKERS = 1
+# Probes of new matches are spread out so a busy lobby is not hit by a burst.
+PROBE_INITIAL_DELAY = 6
+PROBE_INITIAL_SPREAD = 18
+# A probe that finished the handshake but has no match data yet: the node sends
+# GAME_MATCH in response to a GAME_REPLAY_REQUEST, which can take a moment after
+# the handshake (measured: some sessions answered INIT_SUCCESS and then needed
+# more than two seconds). Occupying the spectator slot during the probe is
+# accepted, so this waits long enough to actually receive the match data.
+PROBE_MATCH_WAIT = 6.0
+# A replay request is answered with GAME_MATCH when a newer match has started and
+# with replay data otherwise; one request is enough to learn the match config, so
+# the probe repeats it only this often instead of streaming at the game's three
+# frames (~50ms) rate, which is needed only to follow the inputs.
+WATCH_REQUEST_INTERVAL = 1.0
+# One INIT_REQUEST per marker is enough for a live node; a second one covers a
+# lost datagram. Once the marker that answered is known, the probe sends at most
+# this many further requests and then only listens.
+INIT_ANSWERED_SENDS = 2
+# Once a node has answered (OLLEH or REDIRECT) it is talking to us, so a slow
+# repeat of the request costs the match nothing; a silent node is never repeated
+# at all. This is the rate that keeps the handshake alive without flooding.
+INIT_ANSWERED_INTERVAL = 1.2
+# Hard per-session caps: the redirect chain can bounce between nodes, and each
+# bounce used to re-arm the greeting and the INIT rotation, which is what made a
+# failing probe send fifty packets. Two redirects is all the protocol's first
+# spectator slot needs (the punch is what opens it), and the whole session never
+# sends more than this many INIT_REQUESTs.
+MAX_REDIRECTS = 2
+MAX_INIT_SENDS = 24
+# The four known build markers are the probe's backbone: every additional id
+# only ever gets a slot after them, so no amount of learned traffic can push
+# them out. Confirmed ids come first (a live host accepted them), observed but
+# unconfirmed ids are kept as short hints.
+# How many build markers one probe may ask for (a real client asks for one).
+MAX_MARKER_CANDIDATES = 2
+MAX_LEARNED_ACCEPTED = 2
+MAX_HINT_GAME_IDS = 4
+HINT_ID_WAIT = 0.4
+# Remember the marker a host accepted, keyed by the address the lobby reports
+# for it: later matches from the same host skip both the rotation and the scan.
+HOST_GAME_ID_LIMIT = 1024
+HOST_GAME_ID_TTL = 6 * 3600
+# The game sends five HELLOs per frame while connecting, but the reference
+# spectator implementation sends one burst of five and then waits for OLLEH.
+# That is the minimum that still opens a mapping on the peer and on any relay in
+# between, so a probe sends at most `HELLO_ATTEMPTS` such bursts, `HELLO_RETRY`
+# apart, and nothing after that.
+HELLO_BURST = 5
+HELLO_BURST_GAP = 0.1
+# The doc: after a REDIRECT the client "will simultenously send packets to the
+# target", so the burst is re-armed for the target - but only up to this many
+# bursts per session, which keeps a bouncing probe bounded.
+HELLO_ATTEMPTS = 3
+HELLO_RETRY = 2.0
+# A host only answers an INIT_REQUEST whose game id matches its build, so each
+# known id gets its own window before the probe rotates to the next one.
+INIT_RETRY = 0.5
+INIT_GAME_ID_WAIT = 1.2
+# A host redirects a spectator into its own tree when it has no free child
+# slot.  The relay can still reach that child when it is directly reachable, so
+# the probe does follow a REDIRECT - but only for as long as this, because a
+# child behind NAT never answers and the client itself simply gives up on such
+# a match and lets the user pick another one.
+REDIRECT_WAIT = 2.5
+HIDE_AFTER_FAILURES = 0
+# The protocol's hole punching: a redirected spectator asks the peer that
+# redirected it to punch the target for it - a HELLO whose peer_address is that
+# peer and whose target_address is the redirect target. The peer then sends a
+# PUNCH carrying the spectator's address to the target, and the target answers
+# OLLEH to the spectator, which is what opens its NAT. Without that step a
+# single knock on the target is simply dropped.
+PUNCH_REQUEST_REPEAT = 2
+PUNCH_REQUEST_GAP = 0.1
+# The protocol doc's tree: the host's only child is the client, so a host always
+# redirects a spectator to the client, and the first spectator slot lives there.
+# The lobby reports that player's own address too, which the redirect may not
+# name (it can point at a relay instead), so it is knocked on as well.
+CLIENT_GAME_PORT = 10800
 PROBE_WAIT = 3.0
+# Soku2 hosts answer this player-to-player version query with their version
+# (SokuMod/BackgroundHost.cpp); vanilla games never answer it.
+SOKU2_VERSION_REQUEST = 0xD3
 COUNTRY_RETRY_DELAY = 5
 COUNTRY_CACHE_LIMIT = 4096
 REGION_LOG_TAIL = 8 * 1024 * 1024
 REGION_LOG_POLL = 2
+# The client asks this service for the hostlist; the games it cannot see itself
+# are forwarded from Konni's public list (the client may not be able to reach it,
+# and its entries carry the characters Konni's own relay read).
+KONNI_URL = "https://konni.delthas.fr/games"
+KONNI_REFRESH = 20.0
+KONNI_TIMEOUT = 10.0
 GEO_TOOL = "/root/ips/ips"
 GEO_DATABASE = "/root/ips/qqwry_251208.dat"
 # The lobby monitors already append "<name> <ip> [<region>] … has joined the
@@ -89,12 +187,33 @@ CHARACTER_NAMES = (
     "suika", "reisen", "aya", "komachi", "iku", "tenshi", "sanae", "cirno", "meiling",
     "utsuho", "suwako",
 )
+# Every build marker a host can demand in INIT_REQUEST. The 16 bytes are the
+# game's own version string (th123.exe 0x858B80, 0x858B90 when SWR is not
+# linked); netcode mods rewrite them so that the game's byte-exact version
+# check refuses mixed builds:
+#   0x6C... Giuroll 0.6, 62fps (the common default)  0x6B... Giuroll 0.6, 60fps
+#   0x6E... vanilla           0x46... vanilla, SWR not linked
+#   0x64... SokuRoll          0x6F53D529... SokuRoll, SWR not linked
+#   0x69... / 0x6A... Giuroll < 0.6
+# (Giuroll writes VERSION_BYTE_60/62 into 0x858B80 and into the first byte of
+# every spectate INIT_REQUEST; the maintained fork lists the whole alphabet.)
+# Giuroll and SokuRoll ids share the vanilla NoRoll suffix, so only the first
+# byte differs. Ids outside this table are never guessed for: an unknown mod is
+# simply not probed.
+NOROLL_ID_SUFFIX = bytes.fromhex("7365D9FFC46E488D7CA19231347295")
 SPECTATE_GAME_IDS = (
-    bytes.fromhex("6C7365D9FFC46E488D7CA19231347295"),
-    bytes.fromhex("647365D9FFC46E488D7CA19231347295"),
-    bytes.fromhex("6E7365D9FFC46E488D7CA19231347295"),
-    bytes.fromhex("46C967C8ACF2444DB8B1ECDED4D5404A"),
+    bytes([0x6C]) + NOROLL_ID_SUFFIX,                    # Giuroll 0.6, 62fps
+    bytes([0x6E]) + NOROLL_ID_SUFFIX,                    # vanilla
+    bytes([0x64]) + NOROLL_ID_SUFFIX,                    # SokuRoll
+    bytes([0x6B]) + NOROLL_ID_SUFFIX,                    # Giuroll 0.6, 60fps
+    bytes.fromhex("46C967C8ACF2444DB8B1ECDED4D5404A"),    # vanilla, no SWR
+    bytes.fromhex("6F53D529FAC96018859C21E27136709F"),    # SokuRoll, no SWR
+    bytes([0x69]) + NOROLL_ID_SUFFIX,                    # Giuroll < 0.6
+    bytes([0x6A]) + NOROLL_ID_SUFFIX,                    # Giuroll < 0.6
 )
+# The first entries are the ones actually seen in the wild, so they keep the
+# full reference window; the rest are legacy/rare and only get a short one.
+COMMON_GAME_ID_COUNT = 4
 INIT_REQUEST_STUFF = bytes([0x3B, 0xAA, 0x01, 0x6E, 0x28, 0x00, 0xFC, 0x30])
 PUT_TOKEN = "a4e9c701d83b4f2695ac7e1d0b38f642"
 
@@ -138,14 +257,15 @@ def parse_geo_country(output):
     return country_from_region(output[start + 1:end])
 
 
-def parse_game_match(data):
-    """Read the two characters out of a HOST_GAME/GAME_MATCH packet.
+def parse_match_ids(data):
+    """Read the raw match fields out of a HOST_GAME/GAME_MATCH packet.
 
-    The packet is 0x0D 0x04 followed by a packed PlayerMatchData for each
-    player (character, skin, deck id, deck size, cards, disabled flag), then
-    stage, music, seed and match id.
+    Returns (characters, stage) even when the values are outside the vanilla
+    range, which is what `parse_game_match` filters out: a host running a
+    character mod (Soku2 and friends) reports ids a vanilla client cannot
+    resolve, and the client crashes while loading the watch scene.
     """
-    if len(data) < 12 or data[0] != HOST_GAME or data[1] != GAME_MATCH:
+    if len(data) < 19 or data[0] != HOST_GAME or data[1] != GAME_MATCH:
         return None
     body = data[2:]
     offset = 0
@@ -153,13 +273,46 @@ def parse_game_match(data):
     for _ in range(2):
         if offset + 4 > len(body):
             return None
-        character = body[offset]
+        characters.append(body[offset])
         deck_size = body[offset + 3]
         offset += 4 + deck_size * 2
         if offset >= len(body):
             return None
         offset += 1
-        characters.append(character)
+    if offset >= len(body):
+        return None
+    return characters, body[offset]
+
+
+def incompatible_match_reason(match_ids):
+    """Describe why a match cannot be watched by an unmodified client.
+
+    Only the characters are checked: the vanilla `CharacterPacked` enum has
+    twenty entries, so a larger id can only come from a character mod (Soku2
+    and friends), whose spectator data makes unmodified clients crash while
+    the watch scene loads.  Stage ids are not checked on purpose - vanilla
+    Soku uses ids up to 38 (SokuLib/src/Stage.hpp).
+    """
+    if not match_ids:
+        return ""
+    characters = match_ids[0]
+    if any(character >= len(CHARACTER_NAMES) for character in characters):
+        return "modded characters {:d}/{:d}".format(characters[0], characters[1])
+    return ""
+
+
+def parse_game_match(data):
+    """Read the two characters out of a HOST_GAME/GAME_MATCH packet.
+
+    The packet is 0x0D 0x04 followed by a packed PlayerMatchData for each
+    player (character, skin, deck id, deck size, cards, disabled flag), then
+    stage, music, seed and match id.  Packets that do not name both vanilla
+    characters (for instance the character select placeholder) yield None.
+    """
+    match_ids = parse_match_ids(data)
+    if not match_ids:
+        return None
+    characters = match_ids[0]
     if any(character >= len(CHARACTER_NAMES) for character in characters):
         return None
     return CHARACTER_NAMES[characters[0]], CHARACTER_NAMES[characters[1]]
@@ -262,7 +415,9 @@ def open_upstream(target):
 
 class Hub:
     def __init__(self, bind, public_ip, http_port, control_port, first_port, last_port,
-                 allow_private_targets=False, debug_viewer=None, debug_all=False,
+                 allow_private_targets=False, probe=True, probe_only=None,
+                 konni_url=KONNI_URL, konni_only=False,
+                 debug_viewer=None, debug_all=False,
                  geo_tool=GEO_TOOL, geo_database=GEO_DATABASE, connect_log=CONNECT_LOG):
         self.bind = bind
         self.public_ip = public_ip
@@ -270,6 +425,20 @@ class Hub:
         self.control_port = control_port
         self.ports = range(first_port, last_port + 1)
         self.allow_private_targets = allow_private_targets
+        self.probe_enabled = probe
+        # Testing filter: when set, only matches whose host or client name
+        # contains one of these names are probed. Everything else is still
+        # listed and still watchable; it simply keeps its characters unknown.
+        self.probe_only = [name.lower() for name in (probe_only or []) if name]
+        # Games forwarded from Konni's public list, refreshed in the background.
+        # `konni_only` stops this relay from publishing anything of its own: no
+        # started-match entries, no relay ports, no probes - the service then only
+        # forwards that public list to clients that cannot reach it.
+        self.konni_only = konni_only
+        self.konni_url = konni_url
+        self.konni_games = []
+        self.konni_error = ""
+        self.konni_last = 0.0
         self.debug_viewer = debug_viewer
         self.debug_all = debug_all
         self.geo_tool = geo_tool
@@ -286,6 +455,14 @@ class Hub:
         self.games = {}
         self.hosts = {}
         self.last_put = {}
+        self.probe_inflight = set()
+        # The game id also depends on the local unlock/patch state. Keep the
+        # known vanilla/SokuRoll ids as the backbone of every probe, then keep
+        # confirmed ids and a few unconfirmed hints observed from real
+        # spectator clients passing through this relay.
+        self.spectate_game_ids = list(SPECTATE_GAME_IDS)
+        self.hint_game_ids = []
+        self.host_game_ids = {}
         self.control = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.control.bind(("127.0.0.1", control_port))
         self.control.setblocking(False)
@@ -322,7 +499,7 @@ class Hub:
         """Record name -> ip/country from one connect.log join line."""
         if " has joined the lobby." not in line:
             return
-        body = line.split(",", 1)[1] if "," in line else line
+        body = re.sub(r"^(?:\d+:)?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},", "", line)
         matches = list(IP_REGEX.finditer(body))
         if not matches:
             return
@@ -338,10 +515,9 @@ class Hub:
         address = matches[-1].group()
         tail = body[matches[-1].end():]
         country = ""
-        start = tail.find("[")
-        end = tail.find("]")
-        if 0 <= start < end:
-            country = country_from_region(tail[start + 1:end])
+        region = re.match(r"^\s+\[([^\]]*)\]", tail)
+        if region:
+            country = country_from_region(region.group(1))
         with self.lock:
             self.player_ips[name] = address
             if country:
@@ -426,6 +602,10 @@ class Hub:
             self.selector.unregister(upstream)
             upstream.close()
 
+    def tracing(self, address):
+        """Whether this viewer's packets should be logged (--debug-viewer/--debug-all)."""
+        return self.debug_all or self.debug_viewer == address[0]
+
     def upstream_for(self, key, address, viewer, target):
         family = target[0]
         upstream = viewer["upstreams"].get(family)
@@ -492,6 +672,10 @@ class Hub:
         return None
 
     def sync_games(self, now):
+        if self.konni_only:
+            for key in list(self.games):
+                self.close_game(key)
+            return
         wanted = {}
         for lobby, (instance, timestamp, entries) in list(self.snapshots.items()):
             if now - timestamp > SNAPSHOT_TTL:
@@ -499,44 +683,75 @@ class Hub:
                 continue
             for entry in entries:
                 try:
-                    fallback = None
+                    ipv4_target = None
                     try:
                         ipv4 = ipaddress.IPv4Address(entry["host"])
                         port = int(entry["port"])
                         if (ipv4.is_global or self.allow_private_targets) and 1 <= port <= 65535:
-                            fallback = make_target(str(ipv4), port)
+                            ipv4_target = make_target(str(ipv4), port)
                     except (KeyError, ValueError, TypeError):
                         pass
                     # The Soku spectator HELLO packet embeds two sockaddr_in
                     # structures.  They cannot describe an IPv6 endpoint, so
-                    # use the reported IPv4 endpoint whenever it exists.
-                    # A pure IPv6 game can still be attempted below, but must
-                    # not displace a usable IPv4 route.
-                    target = fallback
+                    # the reported IPv4 endpoint is preferred whenever it
+                    # exists.  The IPv6 endpoint the lobby announced is kept as
+                    # the fallback: an IPv4 node that has no free spectator
+                    # slot redirects into a tree the relay cannot reach, while
+                    # the same match often answers directly over IPv6.
+                    ipv6_target = None
                     if entry.get("ipv6") and entry.get("port6"):
-                        ipv6 = ipaddress.IPv6Address(entry["ipv6"])
-                        port6 = int(entry["port6"])
-                        if (target is None and
-                                (ipv6.is_global or self.allow_private_targets) and 1 <= port6 <= 65535):
-                            target = make_target(str(ipv6), port6)
+                        try:
+                            ipv6 = ipaddress.IPv6Address(entry["ipv6"])
+                            port6 = int(entry["port6"])
+                            if (ipv6.is_global or self.allow_private_targets) and 1 <= port6 <= 65535:
+                                ipv6_target = make_target(str(ipv6), port6)
+                        except (KeyError, ValueError, TypeError):
+                            pass
+                    target = ipv4_target or ipv6_target
                     if target is None:
                         continue
+                    fallback = ipv6_target if (ipv4_target and ipv6_target) else None
                     key = (lobby, instance, int(entry["machine"]), int(entry["generation"]))
+                    game_id = None
+                    if entry.get("game_id"):
+                        try:
+                            candidate = bytes.fromhex(str(entry["game_id"]))
+                            if len(candidate) == 16 and candidate != bytes(16):
+                                game_id = candidate
+                        except ValueError:
+                            pass
                     # host_ip/client_ip are the players' lobby connection
                     # addresses, which is what the region database knows; the
                     # advertised "host" address is only a fallback because it
                     # can be a relay (IPv6Map/swarm).
-                    wanted[key] = (target, fallback if target != fallback else None,
+                    wanted[key] = (target, fallback,
                                    str(entry["host_name"])[:80], str(entry["client_name"])[:80],
                                    str(entry.get("host_ip") or entry.get("host") or ""),
-                                   str(entry.get("client_ip") or ""))
+                                   str(entry.get("client_ip") or ""), game_id)
                 except (KeyError, ValueError, TypeError):
                     continue
+        # The same match can be announced by more than one lobby snapshot (two
+        # lobbies, or a lobby whose instance changed): keep one entry per match,
+        # otherwise the client sees the same players on several relay ports.
+        seen_targets = {}
+        for key in sorted(wanted):
+            target, fallback, host_name, client_name, host_ip, client_ip, game_id = wanted[key]
+            seen_targets[(target_endpoint(target), host_name, client_name)] = key
+        if len(seen_targets) != len(wanted):
+            wanted = {key: value for key, value in wanted.items() if key in set(seen_targets.values())}
+        # One relay port per room, not per battle: a new battle in the same room
+        # takes the port over, so a client that is watching never sees the match
+        # move to another port.
+        by_room = {}
+        for key in self.games:
+            by_room.setdefault(key[:3], []).append(key)
         for key in list(self.games):
             if key not in wanted:
+                if any(other[:3] == key[:3] for other in wanted):
+                    continue            # a newer battle inherits its relay port
                 self.close_game(key)
         used = {route["port"] for game in self.games.values() for route in game["routes"].values()}
-        for key, (target, fallback, host_name, client_name, host_ip, client_ip) in wanted.items():
+        for key, (target, fallback, host_name, client_name, host_ip, client_ip, game_id) in wanted.items():
             self.hosts.pop(target_endpoint(target), None)
             if key in self.games:
                 game = self.games[key]
@@ -547,8 +762,33 @@ class Hub:
                     self.close_child_routes(game)
                 game.update(target=target, fallback=fallback,
                             host_name=host_name, client_name=client_name,
-                            host_ip=host_ip, client_ip=client_ip)
+                            host_ip=host_ip, client_ip=client_ip, game_id=game_id)
                 game["routes"][game["port"]]["target"] = target
+                continue
+            previous = next((other for other in by_room.get(key[:3], ()) if other in self.games), None)
+            if previous is not None:
+                game = self.games.pop(previous)
+                port = game["port"]
+                listener = game["listener"]
+                for viewer in game["viewers"].values():
+                    self.close_viewer(viewer)
+                game["viewers"].clear()
+                self.close_child_routes(game)
+                game.update(target=target, fallback=fallback, host_name=host_name,
+                            client_name=client_name, host_ip=host_ip, client_ip=client_ip,
+                            game_id=game_id, probe_attempts=0, probe_done=False,
+                            probe_after=now + PROBE_INITIAL_DELAY + port % PROBE_INITIAL_SPREAD,
+                            probe_failures=0, incompatible="", verified=False)
+                game["routes"] = {port: dict(port=port, listener=listener, target=target,
+                                             last=time.monotonic())}
+                self.games[key] = game
+                by_room.setdefault(key[:3], []).append(key)
+                try:
+                    self.selector.unregister(listener)
+                except KeyError:
+                    pass
+                self.selector.register(listener, selectors.EVENT_READ, ("listener", key, port))
+                used.add(port)
                 continue
             for relay_port in self.ports:
                 if relay_port in used:
@@ -566,9 +806,10 @@ class Hub:
                             host_name=host_name, client_name=client_name, viewers={},
                             spectatable=True, host_character="", client_character="",
                             host_country="", client_country="",
-                            host_ip=host_ip, client_ip=client_ip,
-                            probe_attempts=0, probe_last=0.0, probe_done=False,
-                            probe_failures=0,
+                            host_ip=host_ip, client_ip=client_ip, game_id=game_id,
+                            probe_attempts=0, probe_done=False,
+                            probe_after=now + PROBE_INITIAL_DELAY + relay_port % PROBE_INITIAL_SPREAD,
+                            probe_failures=0, incompatible="", verified=False,
                             routes={relay_port: root_route})
                 self.games[key] = game
                 self.selector.register(listener, selectors.EVENT_READ, ("listener", key, relay_port))
@@ -614,7 +855,8 @@ class Hub:
                           pending_route=None, last_sent_route=route_port,
                           handshake_started=None, spectator_ready=False,
                           last_init=None, first_hello=None, last_hello=None,
-                          root_hello_response=False, fallback_used=False,
+                          root_hello_response=False, fallback_target=None,
+                          client_node_tried=False,
                           root_progress=False, map_hops=0, map_switched=False)
             game["viewers"][address] = viewer
         viewer["last"] = now
@@ -629,29 +871,62 @@ class Hub:
                 viewer["handshake_started"] = now
             if route_port == game["port"]:
                 viewer["last_init"] = data
+                viewer["last_game_id"] = data[1:17]
+                # 127.0.0.1 is this service's own active probe: only ids
+                # supplied by actual remote clients are learned.
+                if address[0] != "127.0.0.1":
+                    self.learn_game_id(data[1:17])
+                    if viewer.get("logged_marker") != data[1:17]:
+                        viewer["logged_marker"] = data[1:17]
+                        print("Spectator hub: client {}:{} asks to watch {} vs {} "
+                              "with build marker {}".format(
+                                  address[0], address[1], game["host_name"],
+                                  game["client_name"], data[1:17][:1].hex()), flush=True)
         try:
             routes = {
                 (self.public_ip, port): target_endpoint(viewer["actual_targets"].get(port, item["target"]))
                 for port, item in game["routes"].items()
                 if viewer["actual_targets"].get(port, item["target"])[0] == socket.AF_INET
             }
+            fallback = viewer.get("fallback_target")
+            original = data
             data = rewrite_hello_routes(data, routes)
             target = viewer["actual_targets"].get(route_port, route["target"])
             upstream = self.upstream_for(key, address, viewer, target)
             sent = upstream.sendto(data, target_sockaddr(target))
-            if self.debug_viewer == address[0] and data[0] != 1:
+            if fallback:
+                # Mirror the packet to the announced IPv6 endpoint without
+                # giving up the path above; whichever answers first wins.
+                try:
+                    self.upstream_for(key, address, viewer, fallback).sendto(
+                        original, target_sockaddr(fallback))
+                except OSError:
+                    pass
+            if self.tracing(address) and data[0] != 1:
                 source = upstream.getsockname()
                 print("DEBUG viewer {}:{} route {} -> {}:{} from {}:{} opcode {} length {} sent {}".format(
                     address[0], address[1], route_port, target[1], target[2],
                     source[0], source[1], data[0], len(data), sent), flush=True)
+            if data[0] == QUIT:
+                # A probe is deliberately short-lived. Keeping its upstream
+                # sockets around until VIEWER_TTL makes the real host retain
+                # several dead spectators and continue greeting them; repeated
+                # probes then fill the spectator tree and interfere with each
+                # other. QUIT has already reached the selected endpoint, so
+                # the relay state can be released immediately.
+                self.close_viewer(viewer)
+                game["viewers"].pop(address, None)
         except OSError as error:
-            if self.debug_viewer == address[0]:
+            if self.tracing(address):
                 print("DEBUG viewer send error {}:{} {}".format(
                     address[0], address[1], error), flush=True)
 
     @staticmethod
     def route_for_source(game, viewer, source, opcode):
         # Prefer the exact endpoint learned from the child's punch response.
+        fallback = viewer.get("fallback_target")
+        if fallback and target_endpoint(fallback) == source_endpoint(source):
+            return game["routes"].get(game["port"])
         for port, route in game["routes"].items():
             if target_endpoint(viewer["actual_targets"].get(port, route["target"])) == source_endpoint(source):
                 return route
@@ -666,6 +941,54 @@ class Hub:
         return game["routes"].get(viewer["last_sent_route"]) if any(
             route["port"] == viewer["last_sent_route"] for route in matching) else None
 
+    def learn_game_id(self, game_id, accepted=False):
+        """Remember a game id observed from a real spectator client.
+
+        The four known ids are never dropped: they are the only candidates that
+        do not depend on traffic this service cannot verify, and a hostile (or
+        merely modded) client sending garbage ids must not be able to push them
+        out of the probe window. An id a live host answered is put in front of
+        them; an unconfirmed id is only kept as a short hint.
+        """
+        if (not isinstance(game_id, bytes) or len(game_id) != 16 or
+                game_id == bytes(16)):
+            return
+        if not accepted:
+            if game_id in self.spectate_game_ids or game_id in self.hint_game_ids:
+                return
+            self.hint_game_ids.insert(0, game_id)
+            del self.hint_game_ids[MAX_HINT_GAME_IDS:]
+            return
+        if game_id in self.spectate_game_ids:
+            self.spectate_game_ids.remove(game_id)
+        self.hint_game_ids = [item for item in self.hint_game_ids if item != game_id]
+        self.spectate_game_ids.insert(0, game_id)
+        confirmed = [item for item in self.spectate_game_ids if item not in SPECTATE_GAME_IDS]
+        del confirmed[MAX_LEARNED_ACCEPTED:]
+        self.spectate_game_ids = confirmed + [seed for seed in SPECTATE_GAME_IDS]
+        print("Spectator hub: host accepted game id {}".format(game_id.hex()), flush=True)
+
+    def remember_host_game_id(self, host_key, game_id):
+        """Keep the marker a host accepted, so its next match needs no rotation."""
+        if not host_key or not isinstance(game_id, bytes) or len(game_id) != 16:
+            return
+        with self.lock:
+            self.host_game_ids[host_key] = (game_id, time.monotonic())
+            if len(self.host_game_ids) > HOST_GAME_ID_LIMIT:
+                stale = sorted(self.host_game_ids.items(), key=lambda item: item[1][1])
+                for key, _ in stale[:len(self.host_game_ids) - HOST_GAME_ID_LIMIT]:
+                    del self.host_game_ids[key]
+
+    def host_game_id(self, host_key):
+        """The marker this host answered to recently, if any."""
+        if not host_key:
+            return None
+        with self.lock:
+            entry = self.host_game_ids.get(host_key)
+        if not entry or time.monotonic() - entry[1] >= HOST_GAME_ID_TTL:
+            return None
+        return entry[0]
+
     def receive_upstream(self, key, address, family=None):
         game = self.games.get(key)
         viewer = game and game["viewers"].get(address)
@@ -678,10 +1001,11 @@ class Hub:
             if not 0 < len(data) <= MAX_PACKET:
                 return
             route = self.route_for_source(game, viewer, source, data[0])
-            if self.debug_viewer == address[0]:
-                print("DEBUG upstream {}:{} opcode {} length {} route {}".format(
+            if self.tracing(address):
+                subtype = " sub {}".format(data[1]) if data[0] in (HOST_GAME, CLIENT_GAME) and len(data) > 1 else ""
+                print("DEBUG upstream {}:{} opcode {} length {} route {}{}".format(
                     source[0], source[1], data[0], len(data),
-                    route["port"] if route else "dropped"), flush=True)
+                    route["port"] if route else "dropped", subtype), flush=True)
             if not route:
                 return
             endpoint = ipv6map_endpoint(data)
@@ -691,17 +1015,22 @@ class Hub:
                 # viewer keeps talking to this relay port as usual.
                 viewer["last"] = time.monotonic()
                 return
-            if (viewer["fallback_used"] and not viewer["map_switched"] and
-                    route["port"] == game["port"] and family == socket.AF_INET6):
-                return
+            # Answers are relayed unchanged, whether they come from the match's
+            # own node or from the announced IPv6 endpoint tried next to it.
             if route["port"] == game["port"]:
                 viewer["root_hello_response"] = True
             if route["port"] == game["port"] and data[0] in (6, 8):
                 viewer["root_progress"] = True
-            if data[0] == INIT_SUCCESS:
+            if data[0] == INIT_SUCCESS and not game.get("incompatible"):
                 # A real spectator got through, so this game is connectable
                 # even if the probes have been failing.
                 game["probe_failures"] = 0
+                game["verified"] = True
+                accepted_id = viewer.get("last_game_id")
+                if accepted_id:
+                    game["game_id"] = accepted_id
+                    if address[0] != "127.0.0.1":
+                        self.learn_game_id(accepted_id, accepted=True)
                 if not game["spectatable"]:
                     game["spectatable"] = True
                     print("Spectator hub: {} vs {} is connectable again".format(
@@ -709,11 +1038,22 @@ class Hub:
             if data[0] == HOST_GAME and len(data) > 3 and data[1] == GAME_MATCH:
                 # A spectator session already carries the match setup, so the
                 # hostlist characters can be filled without any extra probe.
-                characters = parse_game_match(data)
-                if characters:
-                    game["host_character"], game["client_character"] = characters
-                    game["probe_done"] = True
+                # A match that names modded characters must not come back: an
+                # unmodified client crashes while it loads the watch scene.
+                reason = incompatible_match_reason(parse_match_ids(data))
+                if reason:
+                    self.record_probe_result(key, None, False, reason)
+                else:
+                    characters = parse_game_match(data)
+                    if characters:
+                        game["host_character"], game["client_character"] = characters
+                        game["probe_done"] = True
             if data[0] == 8 and len(data) == 69:
+                # The node in front of the match has no free spectator slot and
+                # redirects the viewer to its child. Pass the redirect through
+                # (the relay rewrote the child address to one of its own ports):
+                # that is the path a real client follows, and the one that works
+                # through the public forwarding services most matches sit behind.
                 target = parse_sockaddr(data[5:21])
                 if target:
                     host = ipaddress.IPv4Address(target[0])
@@ -725,6 +1065,9 @@ class Hub:
                             rewritten[7:9] = child["port"].to_bytes(2, "big")
                             rewritten[9:13] = socket.inet_aton(self.public_ip)
                             data = bytes(rewritten)
+                # the redirect names the client node; knock on the address the
+                # lobby reported for that same player as well
+                self.knock_client_node(key, address, viewer, target)
             elif data[0] == 3 and viewer["pending_route"] == route["port"]:
                 # A punch can make the child answer from a different UDP port
                 # than the one carried in REDIRECT. Keep this endpoint for the
@@ -738,6 +1081,67 @@ class Hub:
         except OSError:
             pass
 
+    def knock_client_node(self, key, address, viewer, redirect_target):
+        """Also greet the client player's own address, which the lobby reported.
+
+        Only the client node has a spectator slot (the host's only child is the
+        client), and a redirect commonly names a relay in front of it. This is
+        an extra attempt next to the redirected path, never a replacement, and
+        it happens once per viewer.
+        """
+        game = self.games.get(key)
+        if not game or viewer.get("client_node_tried"):
+            return False
+        client_ip = game.get("client_ip")
+        if not client_ip:
+            return False
+        try:
+            endpoint = make_target(client_ip, CLIENT_GAME_PORT)
+        except ValueError:
+            return False
+        if redirect_target and target_endpoint(endpoint) == (redirect_target[0], redirect_target[1]):
+            return False                      # the redirect already named it
+        viewer["client_node_tried"] = True
+        route = self.add_route(key, endpoint)
+        if not route:
+            return False
+        try:
+            upstream = self.upstream_for(key, address, viewer, endpoint)
+            for packet in (viewer["last_hello"], viewer["last_init"]):
+                if packet:
+                    upstream.sendto(packet, target_sockaddr(endpoint))
+        except OSError:
+            return False
+        print("Spectator hub: {} vs {} redirected; also greeting the client node {}:{}".format(
+            game["host_name"], game["client_name"], endpoint[1], endpoint[2]), flush=True)
+        return True
+
+    def use_fallback(self, key, address, viewer):
+        """Also try the IPv6 endpoint the lobby announced for this match.
+
+        Only used when the session's current path stayed completely silent
+        (`cleanup` guards that), and it never replaces that path: the viewer
+        keeps talking to the same target as before, and whichever side answers
+        first is the one whose answers are relayed. Re-pointing the session here
+        used to break matches that sit behind a public forwarding service, which
+        only answers over IPv4.
+        """
+        game = self.games.get(key)
+        if not game or not game.get("fallback") or viewer.get("fallback_target"):
+            return False
+        target = game["fallback"]
+        viewer["fallback_target"] = target
+        print("Spectator hub: {} vs {} is silent; also trying the announced IPv6 endpoint {}:{}".format(
+            game["host_name"], game["client_name"], target[1], target[2]), flush=True)
+        try:
+            upstream = self.upstream_for(key, address, viewer, target)
+            for packet in (viewer["last_hello"], viewer["last_init"]):
+                if packet:
+                    upstream.sendto(packet, target_sockaddr(target))
+        except OSError:
+            return False
+        return True
+
     def cleanup(self, now):
         self.sync_games(now)
         for key, game in self.games.items():
@@ -749,20 +1153,8 @@ class Hub:
                                   not viewer["root_progress"] and
                                   viewer["handshake_started"] is not None and
                                   now - viewer["handshake_started"] >= IPV6_FALLBACK_DELAY)
-                if game["fallback"] and not viewer["fallback_used"] and (hello_timed_out or init_timed_out):
-                    target = game["fallback"]
-                    viewer["fallback_used"] = True
-                    viewer["actual_targets"][game["port"]] = target
-                    try:
-                        packet = viewer["last_hello"] if hello_timed_out else viewer["last_init"]
-                        if hello_timed_out:
-                            packet = rewrite_hello_routes(packet, {
-                                (self.public_ip, game["port"]): target_endpoint(target)
-                            })
-                        self.upstream_for(key, address, viewer, target).sendto(
-                            packet, target_sockaddr(target))
-                    except OSError:
-                        pass
+                if game["fallback"] and not viewer.get("fallback_target") and (hello_timed_out or init_timed_out):
+                    self.use_fallback(key, address, viewer)
                 if now - viewer["last"] > VIEWER_TTL:
                     self.close_viewer(viewer)
                     del game["viewers"][address]
@@ -779,59 +1171,250 @@ class Hub:
             if now - entry["last"] > HOST_TTL:
                 del self.hosts[key]
 
-    def probe_characters(self, relay_port):
+    def probe_characters(self, relay_port, preferred_game_id=None, host_key=None, trace=None,
+                         accepted=None):
         """Open a throwaway spectator session and read only the match setup.
+
+        `trace`, when given, collects the opcode of every packet the session
+        receives, and `accepted`, when given, collects the build marker the host
+        answered to; both are only meant for diagnosing a match.
 
         The host pushes HOST_GAME/GAME_MATCH (which carries both characters)
         as soon as a spectator finishes the handshake, so the probe can quit
         right after parsing it instead of watching the match.
+
+        The flow follows the reference spectator implementation
+        (th123-replay-recorder): the host only answers an INIT_REQUEST whose
+        16-byte game id matches its own build, so every known id is tried in
+        turn; the host's own HELLO is answered with OLLEH like a real client
+        does; a REDIRECT is followed because the relay rewrote the child
+        address to one of its own ports, while the root route keeps being
+        greeted so the relay can move the session to the IPv6 endpoint the
+        lobby announced for the same match.
+
+        Candidate order is the four known ids first (a confirmed id and a host
+        hint only reorder them), then a short pass over ids seen from real
+        clients, and finally - on the first probe of a match the lobby could
+        not identify - one bounded scan over every possible Giuroll marker
+        byte.
+
+        Returns (characters, reachable, incompatibility): the last value is a
+        reason string when the host turns out to run a character mod.
         """
         hello = build_spectate_hello((self.public_ip, relay_port))
-        init = build_init_request(SPECTATE_GAME_IDS[0])
-        target = ("127.0.0.1", relay_port)
+        # the two sockaddrs the relay rewrites to the peer and to the redirect
+        # target, i.e. the documented punch request
+        punch_request = None
+        soku2_request = bytes([SOKU2_VERSION_REQUEST, 0, 0, 0])
+        root = ("127.0.0.1", relay_port)
+        target = root
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(0.2)
         state = "hello"
+        game_id_index = 0
+        id_started = 0.0
+        id_answered = False
+        init_sends = 0
         last_hello = 0.0
         last_send = 0.0
+        last_version = 0.0
+        version_requests = 0
+        watch_started = None
+        hello_bursts = 0
+        init_total = 0
+        redirects = 0
         frame = 0
         characters = None
         reachable = False
-        deadline = time.monotonic() + PROBE_WAIT + 4
+        incompatible = ""
+        with self.lock:
+            accepted_ids = list(self.spectate_game_ids)
+            hint_ids = list(self.hint_game_ids)
+        if preferred_game_id:
+            if preferred_game_id in accepted_ids:
+                accepted_ids.remove(preferred_game_id)
+            accepted_ids.insert(0, preferred_game_id)
+        # Ids that are actually seen in the wild keep a full window each; a
+        # legacy/rare id and a hinted id only get a short one. `plan` entries
+        # are (game_id, window, sends, fast): the flag only drives the socket
+        # timeout, so a fast phase does not sleep through its own window.
+        common = list(SPECTATE_GAME_IDS[:COMMON_GAME_ID_COUNT])
+        if preferred_game_id:
+            common = [preferred_game_id] + [item for item in common if item != preferred_game_id]
+        # A real client sends ONE game id; the relay in front of the match sees
+        # every extra candidate as another peer. So a probe asks at most two
+        # markers (the one this host is known to accept first), two requests
+        # each like the reference implementation, and never the legacy ones.
+        plan = [(game_id, INIT_GAME_ID_WAIT, 2, False) for game_id in common[:MAX_MARKER_CANDIDATES]]
+        deadline = time.monotonic() + PROBE_WAIT + 2 + sum(
+            wait for _, wait, _, _ in plan)
+        redirect_deadline = 0.0
         try:
-            while characters is None and time.monotonic() < deadline:
+            while not incompatible and time.monotonic() < deadline:
                 now = time.monotonic()
-                if state == "hello" and now - last_hello >= 0.3:
-                    sock.sendto(hello, target)
-                    last_hello = now
-                elif state == "init" and now - last_send >= 0.5:
-                    sock.sendto(init, target)
-                    last_send = now
-                elif state == "watch" and now - last_send >= 0.05:
-                    sock.sendto(build_replay_request(frame), target)
-                    frame = (frame + 2) & 0xFFFF
-                    last_send = now
+                if redirect_deadline and state == "hello" and now > redirect_deadline:
+                    # The redirect target never greeted us: give up on this
+                    # match quickly instead of spending the whole window.
+                    break
+                if state == "hello" and now - last_hello >= HELLO_RETRY:
+                    if hello_bursts < HELLO_ATTEMPTS:
+                        # A burst like the reference implementation sends: enough
+                        # to open the peer's (and the target's) mapping, then
+                        # silence.
+                        hello_bursts += 1
+                        for index in range(HELLO_BURST):
+                            sock.sendto(hello, target)
+                            if target != root:
+                                # keep greeting the root route: the relay can move
+                                # this session to the match's IPv6 endpoint there
+                                sock.sendto(hello, root)
+                            if index + 1 < HELLO_BURST:
+                                time.sleep(HELLO_BURST_GAP)
+                    # nothing more to send: keep listening until the deadline
+                    last_hello = time.monotonic()
+                elif state == "init":
+                    # A host whose build does not match this game id stays
+                    # silent, so rotate through the known ids - but only while
+                    # it is silent: once it answered (INIT_SUCCESS or a
+                    # REDIRECT) the session belongs to that id and switching
+                    # would look like a different spectator joining. Each id is
+                    # asked twice at most, like the reference client.
+                    send_limit = plan[game_id_index][2] if not id_answered else MAX_INIT_SENDS
+                    candidate_wait = plan[game_id_index][1]
+                    fast = plan[game_id_index][3]
+                    send_interval = (0.0 if fast else INIT_RETRY) if not id_answered \
+                        else INIT_ANSWERED_INTERVAL
+                    if (init_sends >= send_limit and not id_answered and
+                            now - id_started >= candidate_wait):
+                        game_id_index += 1
+                        if game_id_index >= len(plan):
+                            break
+                        id_started = now
+                        last_send = 0.0
+                        init_sends = 0
+                        continue
+                    if init_total >= MAX_INIT_SENDS:
+                        # enough knocking for one probe; the rest of the window
+                        # is spent listening only
+                        break
+                    if (init_sends < send_limit or id_answered) and now - last_send >= send_interval:
+                        packet = build_init_request(plan[game_id_index][0])
+                        sock.sendto(packet, target)
+                        if target != root:
+                            sock.sendto(packet, root)
+                        init_sends += 1
+                        init_total += 1
+                        last_send = now
+                elif state == "watch":
+                    # Ask twice at most: a vanilla host ignores the packet, and
+                    # the match data check still catches a modded host later.
+                    if watch_started is None:
+                        watch_started = now
+                    if version_requests < 2 and now - last_version >= 1.0:
+                        sock.sendto(soku2_request, target)
+                        last_version = now
+                        version_requests += 1
+                    if characters is not None:
+                        break
+                    if now - watch_started >= PROBE_MATCH_WAIT:
+                        # The handshake worked but the match data is not there
+                        # yet (character select). Quit now: the session holds
+                        # the host's only spectator slot, and a real client
+                        # trying to open this match must not be pushed out.
+                        break
+                    if now - last_send >= WATCH_REQUEST_INTERVAL:
+                        # GAME_MATCH is the answer to a replay request when a
+                        # newer match has started; one request is enough for the
+                        # config, so this is not the game's streaming rate
+                        packet = build_replay_request(frame)
+                        sock.sendto(packet, target)
+                        if target != root:
+                            sock.sendto(packet, root)
+                        frame = (frame + 2) & 0xFFFF
+                        last_send = now
                 try:
-                    data, _ = sock.recvfrom(MAX_PACKET + 1)
+                    sock.settimeout(0.005 if (
+                        state == "init" and plan[game_id_index][3]
+                    ) else 0.2)
+                    data, source = sock.recvfrom(MAX_PACKET + 1)
                 except socket.timeout:
                     continue
                 if not data:
                     continue
-                if state == "hello" and data[0] == OLLEH:
+                if trace is not None:
+                    trace.append(data[0])
+                if data[0] == SOKU2_VERSION_REQUEST and len(data) >= 4:
+                    incompatible = "Soku2 version {:d}.{:d}{}".format(
+                        data[1], data[2], chr(data[3]) if data[3] else "")
+                elif data[0] == HELLO:
+                    # The host greets the spectator as well and keeps asking
+                    # until it is answered.
+                    sock.sendto(bytes([OLLEH]), source)
+                    if state == "hello":
+                        state = "init"
+                        last_send = 0.0
+                        id_started = now
+                        init_sends = 0
+                        redirect_deadline = 0.0
+                elif data[0] == OLLEH and state == "hello":
                     state = "init"
                     last_send = 0.0
+                    id_started = now
+                    init_sends = 0
+                    redirect_deadline = 0.0
                 elif data[0] == REDIRECT and len(data) == 69:
+                    redirects += 1
+                    if redirects > MAX_REDIRECTS:
+                        # deeper nodes never served us; stop instead of bouncing
+                        break
                     # The relay rewrote the child address to its own port.
                     target = ("127.0.0.1", int.from_bytes(data[7:9], "big"))
                     state = "hello"
                     last_hello = 0.0
+                    id_started = now
+                    init_sends = 0
+                    id_answered = True
+                    redirect_deadline = now + REDIRECT_WAIT
+                    # Ask the peer that redirected us to punch the target for us
+                    # (protocol_123.md, PUNCH): peer_address = the peer, i.e. our
+                    # root route, target_address = the node it redirected us to.
+                    # The relay rewrites exactly those two sockaddrs, so the peer
+                    # learns the real target and sends it a PUNCH carrying us.
+                    punch_request = b"\x01" + \
+                        sockaddr((self.public_ip, relay_port)) + \
+                        sockaddr((self.public_ip, target[1])) + bytes.fromhex("000000bc")
+                    for index in range(PUNCH_REQUEST_REPEAT):
+                        sock.sendto(punch_request, root)
+                        if index + 1 < PUNCH_REQUEST_REPEAT:
+                            time.sleep(PUNCH_REQUEST_GAP)
+                elif data[0] == INIT_ERROR:
+                    # The build marker was accepted and the request itself was
+                    # refused (spectating disabled, game state).
+                    id_answered = False
+                    id_started = 0.0
+                    init_sends = 0
                 elif data[0] == INIT_SUCCESS:
                     state = "watch"
                     last_send = 0.0
                     reachable = True
+                    id_answered = True
+                    redirect_deadline = 0.0
+                    # This exact marker reached a live host: remember it for
+                    # this host and, when it is not one of the known ids, keep
+                    # it in front of the rotation as well.
+                    if game_id_index < len(plan):
+                        marker = plan[game_id_index][0]
+                        self.remember_host_game_id(host_key, marker)
+                        if accepted is not None:
+                            accepted.append(marker)
+                        if marker not in SPECTATE_GAME_IDS:
+                            self.learn_game_id(marker, accepted=True)
                 elif data[0] == HOST_GAME and len(data) > 3 and data[1] == GAME_MATCH:
-                    characters = parse_game_match(data)
+                    match_ids = parse_match_ids(data)
+                    incompatible = incompatible_match_reason(match_ids)
+                    if match_ids:
+                        characters = parse_game_match(data)
         except OSError:
             pass
         finally:
@@ -840,90 +1423,239 @@ class Hub:
             except OSError:
                 pass
             sock.close()
-        return characters, reachable
+        return characters, reachable, incompatible
 
-    def record_probe_result(self, key, characters, reachable):
+    def record_probe_result(self, key, characters, reachable, incompatible=""):
         """Use one probe's outcome to decide whether the game stays listed.
 
         Reaching INIT_SUCCESS means the match can be watched (even when no
         characters are known yet, for instance while the players are still in
         the character select screen). Repeatedly failing means nobody can
         connect, so the entry is hidden from the hostlist; probing continues
-        and the entry comes back as soon as a handshake succeeds.
+        and the entry comes back as soon as a handshake succeeds. A match whose
+        host runs a character mod is hidden for good, because entering it
+        crashes unmodified clients while the watch scene loads.
         """
         with self.lock:
             game = self.games.get(key)
             if not game:
                 return
+            if incompatible and not game.get("incompatible"):
+                game["incompatible"] = incompatible
+                game["spectatable"] = False
+                print("Spectator hub: hiding incompatible game {} vs {} ({}; port {})".format(
+                    game["host_name"], game["client_name"], incompatible, game["port"]), flush=True)
+            if game.get("incompatible"):
+                return
             if reachable:
                 game["probe_failures"] = 0
+                game["verified"] = True
                 if not game["spectatable"]:
                     game["spectatable"] = True
                     print("Spectator hub: {} vs {} is connectable again".format(
                         game["host_name"], game["client_name"]), flush=True)
                 if characters:
+                    changed = characters != (
+                        game.get("host_character", ""), game.get("client_character", ""))
                     game["host_character"], game["client_character"] = characters
                     game["probe_done"] = True
+                    if changed:
+                        print("Spectator hub: detected {} ({}) vs {} ({}) on port {}".format(
+                            game["host_name"], characters[0], game["client_name"],
+                            characters[1], game["port"]), flush=True)
                 return
             game["probe_failures"] = game.get("probe_failures", 0) + 1
-            if game["spectatable"] and game["probe_failures"] >= HIDE_AFTER_FAILURES:
+            if (HIDE_AFTER_FAILURES and game["spectatable"] and
+                    game["probe_failures"] >= HIDE_AFTER_FAILURES):
                 game["spectatable"] = False
                 print("Spectator hub: hiding unconnectable game {} vs {} (port {})".format(
                     game["host_name"], game["client_name"], game["port"]), flush=True)
 
     def probe_candidates(self, now):
-        """Games that still need a character probe, and when to try again.
+        """Matches that still need their characters, due for their one probe.
 
-        Hosts only publish HOST_GAME/GAME_MATCH once the match itself starts,
-        so a game that appears while the players are still in the character
-        select screen cannot be read yet: retry quickly at first and then keep
-        retrying slowly until the match reports its setup.
+        A match is probed at most once, and only while its characters are
+        unknown: they cannot change during a match, and each session occupies
+        the host's only spectator slot. A match whose characters already arrived
+        - from its probe or from a real spectator session - is never probed. A
+        match a real client is currently watching is left for that session and
+        keeps waiting for its own probe.
         """
         candidates = []
+        if not self.probe_enabled:
+            return candidates
         with self.lock:
+            if len(self.probe_inflight) >= PROBE_WORKERS:
+                return candidates
             for key, game in self.games.items():
-                if game.get("host_character") and game.get("client_character"):
+                if self.probe_only and not any(
+                        name in game["host_name"].lower() or name in game["client_name"].lower()
+                        for name in self.probe_only):
                     continue
-                if game.get("probe_done"):
+                if game.get("incompatible") or game.get("probe_done"):
                     continue
-                attempts = game.get("probe_attempts", 0)
-                cooldown = PROBE_COOLDOWN if attempts < PROBE_FAST_ATTEMPTS else PROBE_SLOW_COOLDOWN
-                if now - game.get("probe_last", 0.0) < cooldown:
+                if game.get("probe_attempts"):
                     continue
-                game["probe_attempts"] = attempts + 1
-                game["probe_last"] = now
+                if any(address[0] != "127.0.0.1" and viewer.get("spectator_ready")
+                       for address, viewer in game["viewers"].items()):
+                    # A real client already opened this match, so its session
+                    # carries the match data and the probe is not needed. A
+                    # client whose attempt is still failing (no INIT_SUCCESS)
+                    # must not block the match's one probe.
+                    continue
+                if key in self.probe_inflight:
+                    continue
+                if now < game.get("probe_after", 0.0):
+                    continue
+                game["probe_attempts"] = 1
                 candidates.append((key, game["port"]))
+                if len(self.probe_inflight) + len(candidates) >= PROBE_WORKERS:
+                    break
         return candidates
+
+    def run_probe(self, key, relay_port):
+        try:
+            with self.lock:
+                game = self.games.get(key)
+                authoritative = game and game.get("game_id")
+                host_key = game and (game.get("host_ip") or game["target"][1])
+            # An id published by the lobby comes from the host's own memory; a
+            # cached one was accepted by this host before. Either only reorders
+            # the known ids, and an unknown mod is not guessed for at all.
+            preferred_game_id = authoritative or self.host_game_id(host_key)
+            with self.lock:
+                game = self.games.get(key)
+                if game is not None:
+                    print("Spectator hub: probing {} vs {} (port {}, marker {}, attempt {})".format(
+                        game["host_name"], game["client_name"], relay_port,
+                        preferred_game_id[:1].hex() if preferred_game_id else "any",
+                        game.get("probe_attempts", 1)), flush=True)
+            accepted = []
+            characters, reachable, incompatible = self.probe_characters(
+                relay_port, preferred_game_id, host_key, accepted=accepted)
+            if accepted:
+                # The marker a live host answered to is ground truth: it is what
+                # a client must send to open this match, so publish it.
+                with self.lock:
+                    game = self.games.get(key)
+                    if game is not None and game.get("game_id") != accepted[0]:
+                        game["game_id"] = accepted[0]
+                        print("Spectator hub: {} vs {} answers build marker {}".format(
+                            game["host_name"], game["client_name"],
+                            accepted[0][:1].hex()), flush=True)
+            self.record_probe_result(key, characters, reachable, incompatible)
+        except Exception as error:  # keep one broken probe from killing the loop
+            print("Spectator hub: probe failed for {}: {}".format(key, error), flush=True)
+        finally:
+            with self.lock:
+                self.probe_inflight.discard(key)
 
     def probe_loop(self):
         while True:
             time.sleep(1.0)
             for key, relay_port in self.probe_candidates(time.monotonic()):
-                characters, reachable = self.probe_characters(relay_port)
-                self.record_probe_result(key, characters, reachable)
-                time.sleep(0.2)
+                with self.lock:
+                    self.probe_inflight.add(key)
+                threading.Thread(target=self.run_probe, args=(key, relay_port),
+                                 daemon=True).start()
+
+    def fetch_konni(self):
+        """Read Konni's public game list, normalised to what the client expects."""
+        request = urllib.request.Request(self.konni_url, headers={"User-Agent": "SokuLobbies/1.0"})
+        with urllib.request.urlopen(request, timeout=KONNI_TIMEOUT) as response:
+            entries = json.loads(response.read().decode("utf-8", "replace"))
+        if not isinstance(entries, list):
+            raise ValueError("konni list is not a list")
+        games = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            ip = str(entry.get("ip") or "")[:64]
+            if ":" not in ip:
+                continue
+            started = bool(entry.get("started", True))
+            game = dict(started=started, spectatable=bool(entry.get("spectatable", True)),
+                        host_name=str(entry.get("host_name") or "?")[:80],
+                        client_name=str(entry.get("client_name") or "?")[:80],
+                        ip=ip, konni=True)
+            if started:
+                game.update(
+                    verified=False,
+                    host_character=str(entry.get("host_character") or ""),
+                    client_character=str(entry.get("client_character") or ""),
+                    host_country=str(entry.get("host_country") or ""),
+                    client_country=str(entry.get("client_country") or ""),
+                    host_build="")
+            else:
+                game.update(host_country=str(entry.get("host_country") or ""),
+                            message=str(entry.get("message") or "")[:160],
+                            autopunch=bool(entry.get("autopunch", False)),
+                            ranked=bool(entry.get("ranked", False)))
+            games.append(game)
+        return games
+
+    def konni_loop(self):
+        while True:
+            try:
+                games = self.fetch_konni()
+                with self.lock:
+                    changed = len(games) != len(self.konni_games)
+                    self.konni_games = games
+                    self.konni_last = time.monotonic()
+                    self.konni_error = ""
+                if changed:
+                    print("Spectator hub: forwarded {} games from {}".format(
+                        len(games), self.konni_url), flush=True)
+            except Exception as error:
+                with self.lock:
+                    if self.konni_error != str(error):
+                        self.konni_error = str(error)
+                        print("Spectator hub: konni list unavailable ({}); keeping {}".format(
+                            error, len(self.konni_games)), flush=True)
+            time.sleep(KONNI_REFRESH)
 
     def list_games(self):
         with self.lock:
+            if self.konni_only:
+                return list(self.konni_games)
             result = []
             for game in self.games.values():
                 if not game["spectatable"]:
                     continue
                 result.append(dict(started=True, spectatable=True,
+                                   verified=bool(game.get("verified")),
                                    host_name=game["host_name"], client_name=game["client_name"],
                                    host_character=game.get("host_character", ""),
                                    client_character=game.get("client_character", ""),
                                    host_country=game.get("host_country", ""),
                                    client_country=game.get("client_country", ""),
+                                   # The build marker a spectator must send to be
+                                   # accepted; a client whose own marker differs
+                                   # cannot open this match.
+                                   host_build=(game.get("game_id") or b"")[:1].hex(),
                                    ip="{}:{}".format(self.public_ip, game["port"])))
             for entry in self.hosts.values():
                 result.append(dict(started=False, host_name=entry["name"],
                                    host_country="", message=entry["message"],
                                    autopunch=False, ranked=False,
                                    ip="{}:{}".format(entry["host"], entry["port"])))
+            # what the client could not see by itself is forwarded from Konni,
+            # skipping the games this relay already reports (same players)
+            seen = {(game.get("host_name", ""), game.get("client_name", ""))
+                    for game in result}
+            for entry in self.konni_games:
+                key = (entry.get("host_name", ""), entry.get("client_name", ""))
+                if entry["started"] and key in seen:
+                    continue
+                seen.add(key)
+                result.append(entry)
             return result
 
     def add_host(self, data, source):
+        if self.konni_only:
+            # The client registers with the public list directly; this relay has
+            # no hostlist of its own in this mode.
+            return True
         try:
             host = ipaddress.IPv4Address(data["host"])
             port = int(data["port"])
@@ -984,6 +1716,8 @@ class Hub:
         threading.Thread(target=http.serve_forever, daemon=True).start()
         threading.Thread(target=self.probe_loop, daemon=True).start()
         threading.Thread(target=self.country_loop, daemon=True).start()
+        if self.konni_url:
+            threading.Thread(target=self.konni_loop, daemon=True).start()
         if self.connect_log:
             threading.Thread(target=self.region_log_loop, daemon=True).start()
         print("Hostlist HTTP :{}; control 127.0.0.1:{}; relay UDP {}-{}; region db {}; lobby log {}".format(
@@ -1012,6 +1746,20 @@ if __name__ == "__main__":
     parser.add_argument("--control-port", type=int, default=18081)
     parser.add_argument("--first-port", type=int, default=5501)
     parser.add_argument("--last-port", type=int, default=5599)
+    parser.add_argument("--konni-only", action="store_true",
+                        help="forward the public game list and publish nothing of "
+                             "our own (no relay ports, no probing)")
+    parser.add_argument("--konni-url", default=KONNI_URL,
+                        help="forward this public game list to clients (default {})".format(KONNI_URL))
+    parser.add_argument("--no-konni", action="store_true",
+                        help="do not forward the public game list")
+    parser.add_argument("--probe-only", action="append", metavar="NAME",
+                        help="only probe matches whose host or client name contains "
+                             "NAME (repeatable); everything else is still listed and "
+                             "still watchable")
+    parser.add_argument("--no-probe", action="store_true",
+                        help="serve the hostlist and relay spectators, but never "
+                             "open a session of our own to read characters")
     parser.add_argument("--debug-viewer")
     parser.add_argument("--debug-all", action="store_true")
     parser.add_argument("--geo-tool", default=GEO_TOOL)
@@ -1019,6 +1767,10 @@ if __name__ == "__main__":
     parser.add_argument("--connect-log", default=CONNECT_LOG)
     args = parser.parse_args()
     Hub(args.bind, args.public_ip, args.http_port, args.control_port,
-        args.first_port, args.last_port, debug_viewer=args.debug_viewer,
+        args.first_port, args.last_port, probe=not args.no_probe,
+        probe_only=args.probe_only,
+        konni_url=None if args.no_konni else args.konni_url,
+        konni_only=args.konni_only,
+        debug_viewer=args.debug_viewer,
         debug_all=args.debug_all, geo_tool=args.geo_tool,
         geo_database=args.geo_database, connect_log=args.connect_log).run()
