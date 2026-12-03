@@ -38,6 +38,7 @@ private:
 	std::atomic_bool _enabled{false};
 	std::atomic_bool _stopping{false};
 	std::atomic_bool _workerFailed{false};
+	bool _relayFallback = true;
 	mutable std::atomic_ullong _lastInvalidNameLogAt{0};
 	std::unordered_map<std::string, Rating> _byPlayedAs;
 	std::unordered_map<std::string, Rating> _byName;

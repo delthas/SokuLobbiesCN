@@ -1,5 +1,6 @@
 #include "RelativeRatings.hpp"
 #include "RatingsJson.hpp"
+#include "RatingsRelayPolicy.hpp"
 #include "RatingsNetworkDiagnostics.hpp"
 #include "ClientTransport.hpp"
 #include "HttpResponseBuffer.hpp"
@@ -105,6 +106,8 @@ RelativeRatings::RelativeRatings(const std::wstring &moduleDirectory) :
 	_caPath((std::filesystem::path(moduleDirectory) / L"assets/ratings/curl-ca-bundle.crt").wstring()),
 	_debugLogPath((std::filesystem::path(moduleDirectory) / L"ratings-debug.log").wstring())
 {
+	const auto iniPath = (std::filesystem::path(moduleDirectory) / L"SokuLobbies.ini").wstring();
+	_relayFallback = GetPrivateProfileIntW(L"Lobby", L"RatingsRelayFallback", 1, iniPath.c_str()) != 0;
 }
 
 void RelativeRatings::_debugLog(const std::string &message) const
@@ -222,9 +225,15 @@ bool RelativeRatings::lookup(const std::string &profile, Rating &rating) const
 		const auto now = fileTimeNow();
 		auto checked = _profileChecked.find(name);
 		if ((checked == _profileChecked.end() || now < checked->second || now - checked->second > 6000000000ULL) && _pendingProfiles.size() < 1000) {
-			_profileChecked[name] = now;
 			_pendingProfiles.push_back(name);
-			_profileStatus[name] = {RatingRequests::State::Loading};
+			try {
+				_profileStatus[name] = {RatingRequests::State::Loading};
+				_profileChecked[name] = now;
+			} catch (...) {
+				_pendingProfiles.pop_back();
+				_profileStatus.erase(name);
+				throw;
+			}
 			_wake.notify_all();
 		}
 	}
@@ -429,7 +438,10 @@ void RelativeRatings::_downloadProfiles(const std::vector<std::string> &profiles
 
 	std::string lastFetchInfo;
 	RatingRequests::Status lastFailure{RatingRequests::State::Internal};
-	auto fetch = [&](const std::string &url, const std::string *postBody, std::string &body, const std::string &label) {
+	bool lastRelayRetryable = false;
+	auto fetchAttempt = [&](const std::string &url, const std::string *postBody, std::string &body, const std::string &label, bool relay) {
+		lastRelayRetryable = false;
+		body.clear();
 		DownloadBuffer response{{}, &_enabled, &_stopping};
 		curl_slist *headers = nullptr;
 		ClientConstructionGuard freeHeaders([&]() noexcept { curl_slist_free_all(headers); });
@@ -460,6 +472,14 @@ void RelativeRatings::_downloadProfiles(const std::vector<std::string> &profiles
 		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
 		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 		curl_easy_setopt(curl, CURLOPT_CAINFO, caPath.c_str());
+		curl_easy_setopt(curl, CURLOPT_PROXY, relay ? ratingsRelayUrl : "");
+		if (relay) {
+			curl_easy_setopt(curl, CURLOPT_PROXYTYPE, CURLPROXY_HTTP);
+			curl_easy_setopt(curl, CURLOPT_HTTPPROXYTUNNEL, 1L);
+			curl_easy_setopt(curl, CURLOPT_PROXYAUTH, CURLAUTH_BASIC);
+			curl_easy_setopt(curl, CURLOPT_PROXYUSERPWD, ratingsRelayCredentials);
+			curl_easy_setopt(curl, CURLOPT_NOPROXY, "");
+		}
 		curl_easy_setopt(curl, CURLOPT_USERAGENT, "SokuLobbies-RelativeRatings/1.0");
 		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveBody);
 		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
@@ -472,11 +492,12 @@ void RelativeRatings::_downloadProfiles(const std::vector<std::string> &profiles
 			curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postBody->c_str());
 			curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(postBody->size()));
 		}
-		_debugLog("request start: " + label + " backend=mbedTLS route=default verify_peer=true verify_host=true connect_timeout=6s timeout=15s");
+		_debugLog("request start: " + label + " backend=mbedTLS route=" + (relay ? "server-relay" : "direct") + " verify_peer=true verify_host=true connect_timeout=6s timeout=15s");
 		const auto result = curl_easy_perform(curl);
 		long code = 0;
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
 		lastFailure = classifyRatingFailure(result, code);
+		lastRelayRetryable = ratingsRelayEligible(lastFailure) && result != CURLE_WRITE_ERROR && result != CURLE_ABORTED_BY_CALLBACK;
 		lastFetchInfo = label + " result=" + curl_easy_strerror(result) + " http=" + std::to_string(code) +
 			" bytes=" + std::to_string(response.body.size());
 #ifdef SOKU_RATINGS_DIAGNOSTICS
@@ -512,7 +533,7 @@ void RelativeRatings::_downloadProfiles(const std::vector<std::string> &profiles
 		const bool transportFailure = result == CURLE_SSL_CONNECT_ERROR || result == CURLE_COULDNT_CONNECT ||
 			result == CURLE_COULDNT_RESOLVE_HOST || result == CURLE_OPERATION_TIMEDOUT ||
 			result == CURLE_RECV_ERROR || result == CURLE_SEND_ERROR || result == CURLE_GOT_NOTHING;
-		if (transportFailure && !_networkProbeDone && _enabled.load() && !_stopping.load()) {
+		if (transportFailure && (relay || !_relayFallback) && !_networkProbeDone && _enabled.load() && !_stopping.load()) {
 			_networkProbeDone = true;
 			try {
 				probeRatingsNetwork(url, postBody, caPath, _enabled, _stopping,
@@ -526,6 +547,12 @@ void RelativeRatings::_downloadProfiles(const std::vector<std::string> &profiles
 		body = std::move(response.body);
 		if (body.empty()) lastFailure = {RatingRequests::State::InvalidResponse};
 		return !body.empty();
+	};
+	auto fetch = [&](const std::string &url, const std::string *postBody, std::string &body, const std::string &label) {
+		if (fetchAttempt(url, postBody, body, label, false)) return true;
+		if (!_relayFallback || !lastRelayRetryable || !_enabled.load() || _stopping.load()) return false;
+		_debugLog("direct request failed; trying ratings server relay once: " + label);
+		return fetchAttempt(url, postBody, body, label, true);
 	};
 	auto queryBatch = [&](const std::vector<std::string> &names, std::string &body) {
 		const auto safeNames = ClientNames::ratingNames(names);
