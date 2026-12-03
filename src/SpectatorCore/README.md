@@ -80,7 +80,8 @@ Two systemd units are supplied alongside this README:
 Both run as the same unprivileged user. Configure `/etc/soku-spectator.env`:
 
 ```ini
-PUBLIC_IP=43.136.23.115
+# Replace the example address with the public address of your spectator server.
+PUBLIC_IP=192.0.2.10
 ```
 
 Back up and stop the existing service before enabling these units; the control
@@ -168,7 +169,7 @@ Client test configuration (no DLL replacement required):
 
 ```ini
 [Lobby]
-HostlistUrl=http://43.136.23.115:5504/games
+HostlistUrl=http://192.0.2.10:5504/games
 ```
 
 Join the clearly named `TEST-Cpp-Spectator-0764` lobby on port 6011. Games in
