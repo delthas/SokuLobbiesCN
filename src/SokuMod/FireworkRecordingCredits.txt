@@ -1,0 +1,80 @@
+烟花立体声录音素材来源 / Stereo firework recording credits
+
+All source audio is CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
+Edited public HQ previews: trimmed, DC-corrected, gain-adjusted and edge-faded.
+Original stereo channels and the relative levels of individual shots are retained.
+Used only as sound assets in this mod, not for model training.
+No looping whistle or synthesized explosion is layered over every launch.
+
+Firework Launch (2) — LukaCafuka
+https://freesound.org/people/LukaCafuka/sounds/750685/
+CC0 1.0
+https://cdn.freesound.org/previews/750/750685_16236894-hq.mp3
+
+Firework Launch (1) — LukaCafuka
+https://freesound.org/people/LukaCafuka/sounds/750684/
+CC0 1.0
+https://cdn.freesound.org/previews/750/750684_16236894-hq.mp3
+
+Firework Crackle — LukaCafuka
+https://freesound.org/people/LukaCafuka/sounds/750682/
+CC0 1.0
+https://cdn.freesound.org/previews/750/750682_16236894-hq.mp3
+
+Fireworks Single Shots — unfa
+https://freesound.org/people/unfa/sounds/209316/
+CC0 1.0
+https://cdn.freesound.org/previews/209/209316_1038806-hq.mp3
+
+distant firework boom.wav — Hajisounds
+https://freesound.org/people/Hajisounds/sounds/640697/
+CC0 1.0
+https://cdn.freesound.org/previews/640/640697_13632374-hq.mp3
+
+Fireworks - Pop Pop Crackle — el_boss
+https://freesound.org/people/el_boss/sounds/588198/
+CC0 1.0
+https://cdn.freesound.org/previews/588/588198_9129912-hq.mp3
+
+Firecracker fountain — j1987
+https://freesound.org/people/j1987/sounds/140716/
+CC0 1.0
+https://cdn.freesound.org/previews/140/140716_367313-hq.mp3
+
+Firecracker — j1987
+https://freesound.org/people/j1987/sounds/140711/
+CC0 1.0
+https://cdn.freesound.org/previews/140/140711_367313-hq.mp3
+
+Botel Rocket Launch.wav — Bryce835
+https://freesound.org/people/Bryce835/sounds/695730/
+CC0 1.0
+https://cdn.freesound.org/previews/695/695730_8779949-hq.mp3
+
+RiseA: 750684, 0.3–1.8 seconds, stereo
+RiseB: 750685, 0.12–2.15 seconds, stereo
+RiseC: 695730, 0.12–1.05 seconds, stereo
+AirA: 750685, 0.75–1.75 seconds, stereo
+AirB: 750684, 0.8–1.7 seconds, stereo
+AirC: 140716, 1.1–2.1 seconds, stereo
+Boom0: 209316, 0.035–1.8 seconds, stereo
+Boom1: 209316, 3.415–5.2 seconds, stereo
+Boom2: 209316, 6.63–8.4 seconds, stereo
+Boom3: 209316, 9.87–11.6 seconds, stereo
+Boom4: 209316, 12.98–14.8 seconds, stereo
+Boom5: 209316, 15.53–17.4 seconds, stereo
+Far0: 640697, 0.17–1.7 seconds, stereo
+Crackle0: 588198, 0.9–2.7 seconds, stereo
+Crackle1: 750682, 0.005–1.4 seconds, stereo
+Crackle2: 140711, 0.0–1.05 seconds, stereo
+Crackle3: 140716, 2.9–4.65 seconds, stereo
+Pop0: 588198, 0.74–0.98 seconds, stereo
+Pop1: 140711, 0.315–0.57 seconds, stereo
+Pop2: 750682, 0.315–0.57 seconds, stereo
+Pop3: 209316, 12.98–13.25 seconds, stereo
+Tail0: 140716, 1.2–2.8 seconds, stereo
+Tail1: 588198, 1.8–2.65 seconds, stereo
+Tail2: 209316, 3.6–5.1 seconds, stereo
+Tail3: 640697, 0.7–1.7 seconds, stereo
+Boom6: 588198, 0.08–0.65 seconds, stereo
+Boom7: 588198, 0.74–1.65 seconds, stereo
