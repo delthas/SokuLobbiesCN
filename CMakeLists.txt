@@ -1,13 +1,22 @@
 cmake_minimum_required(VERSION 3.15)
 project(SokuLobbies)
 
-# Preserve exception unwinding even when a build preset replaces CXX flags.
+# Some build presets replace CMAKE_CXX_FLAGS, dropping MSVC's default /EHsc.
+# JSON error handling and worker cleanup require real C++ exception unwinding.
 if(MSVC)
 	add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
 endif()
 
+SET(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -pthread")
+set(MAIN_SERVER_HOST "pinkysmile.fr")
+set(NOLOG 1)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/pkgs)
+option(SOKU_SPECTATOR_TEST_CLIENT "Allow the dedicated test client to authenticate against the test hostlist" OFF)
+option(SOKULOBBIES_BUILD_SPECTATOR_CORE "Build the Linux spectator UDP core" OFF)
+if(SOKULOBBIES_BUILD_SPECTATOR_CORE)
+	add_subdirectory(src/SpectatorCore)
+endif()
 
 if (CMAKE_BUILD_TYPE STREQUAL Debug)
 	if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -50,6 +59,7 @@ if (WIN32)
 endif()
 
 if (SFML_FOUND)
+
 	add_executable(
 		SokuLobbiesServer
 		src/Server/main.cpp
@@ -59,6 +69,14 @@ if (SFML_FOUND)
 		src/Common/Socket.cpp
 		src/Server/Connection.cpp
 		src/Server/Connection.hpp
+		src/Server/MessageAdmission.hpp
+		src/Server/OutboundQueue.hpp
+		src/Server/FanoutBudget.hpp
+		src/Server/AsyncLog.cpp
+		src/Server/AsyncLog.hpp
+		src/Server/StateExecutor.hpp
+		src/Server/NetworkReactor.cpp
+		src/Server/NetworkReactor.hpp
 		src/Server/Server.cpp
 		src/Server/Server.hpp
 		src/Common/GuardedMutex.cpp
@@ -73,18 +91,55 @@ if (SFML_FOUND)
 	if (MAIN_SERVER_HOST)
 		target_compile_definitions(SokuLobbiesServer PRIVATE MAIN_SERVER_HOST="${MAIN_SERVER_HOST}")
 	endif ()
+	if (MSVC)
+		set_property(TARGET SokuLobbiesServer PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+		target_compile_options(SokuLobbiesServer PRIVATE /utf-8 /DNOMINMAX)
+		target_link_options(SokuLobbiesServer PRIVATE "$<$<CONFIG:Release>:/PDBALTPATH:SokuLobbiesServer.pdb>")
+	endif()
 	target_include_directories(SokuLobbiesServer PRIVATE ${SFML_INCLUDE_DIRS} src/SokuMod)
 	if (WIN32)
 		target_link_libraries(SokuLobbiesServer ${SFML_NETWORK_LIBRARY} ${SFML_SYSTEM_LIBRARY} ws2_32)
 	else()
 		target_link_libraries(SokuLobbiesServer ${SFML_NETWORK_LIBRARY} ${SFML_SYSTEM_LIBRARY})
 	endif()
+	option(SOKULOBBIES_BUILD_SERVER_TESTS "Build server connection, traffic and auto-kick regression tests" OFF)
+	if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_compile_definitions(SokuLobbiesServer PRIVATE SOKU_EPOLL_NETWORK=1)
+	endif()
+	if (SOKULOBBIES_BUILD_SERVER_TESTS)
+		enable_testing()
+		get_target_property(SERVER_TEST_SOURCES SokuLobbiesServer SOURCES)
+		list(REMOVE_ITEM SERVER_TEST_SOURCES src/Server/main.cpp)
+		add_executable(SokuLobbiesServerTests tests/ServerStateTests.cpp ${SERVER_TEST_SOURCES})
+		if (MSVC)
+			target_compile_options(SokuLobbiesServerTests PRIVATE /utf-8 /DNOMINMAX)
+		endif()
+		target_compile_definitions(SokuLobbiesServerTests PRIVATE MAIN_SERVER_HOST="${MAIN_SERVER_HOST}")
+		if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+			target_compile_definitions(SokuLobbiesServerTests PRIVATE SOKU_EPOLL_NETWORK=1)
+		endif()
+		target_include_directories(SokuLobbiesServerTests PRIVATE ${SFML_INCLUDE_DIRS} src/SokuMod src/Server)
+		target_link_libraries(SokuLobbiesServerTests ${SFML_NETWORK_LIBRARY} ${SFML_SYSTEM_LIBRARY})
+		if (WIN32)
+			target_link_libraries(SokuLobbiesServerTests ws2_32)
+		endif()
+		add_test(NAME ServerStateRegression COMMAND SokuLobbiesServerTests)
+		set_tests_properties(ServerStateRegression PROPERTIES TIMEOUT 60)
+		if (UNIX)
+			find_package(Python3 COMPONENTS Interpreter QUIET)
+			if (Python3_Interpreter_FOUND)
+				add_test(NAME ServerLogPipeBackpressure COMMAND ${Python3_EXECUTABLE}
+					${CMAKE_SOURCE_DIR}/tests/test_server_log_pipe.py $<TARGET_FILE:SokuLobbiesServerTests>)
+				set_tests_properties(ServerLogPipeBackpressure PROPERTIES TIMEOUT 20)
+			endif()
+		endif()
+	endif()
 endif()
 
 option(SOKULOBBIES_BUILD_CLIENT_TESTS "Build standalone client transport regression tests" OFF)
 if (SOKULOBBIES_BUILD_CLIENT_TESTS)
 	enable_testing()
-	add_executable(SokuLobbiesClientTests tests/ClientTransportTests.cpp src/Common/Socket.cpp src/SokuMod/ClientChatLog.cpp)
+	add_executable(SokuLobbiesClientTests tests/ClientTransportTests.cpp src/Common/Packet.cpp src/Common/Socket.cpp src/SokuMod/ClientChatLog.cpp)
 	target_include_directories(SokuLobbiesClientTests PRIVATE src/SokuMod)
 	if (WIN32)
 		target_link_libraries(SokuLobbiesClientTests ws2_32)
@@ -114,6 +169,9 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
 		set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 	endif()
 	add_subdirectory(src/SokuMod/SokuLib)
+	add_library(SokuSpectatorSocksMod MODULE src/SpectatorSocksMod/main.cpp)
+	target_include_directories(SokuSpectatorSocksMod PRIVATE src/SokuMod/SokuLib/src)
+	target_link_libraries(SokuSpectatorSocksMod PRIVATE SokuLib shell32 user32)
 
 	# mbedTLS
 	option(ENABLE_PROGRAMS "" OFF)
@@ -223,13 +281,24 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
 		src/Common/shiftJISReverseConvTable.inl
 	)
 	target_compile_options(SokuLobbiesMod PRIVATE /Zi /utf-8)
+    option(SOKU_CLIENT_RELEASE_HARDENING "Enable release link-time optimization and private-symbol path hygiene" ON)
+    if(SOKU_CLIENT_RELEASE_HARDENING)
+        set_property(TARGET SokuLobbiesMod PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        target_link_options(SokuLobbiesMod PRIVATE "$<$<CONFIG:Release>:/PDBALTPATH:SokuLobbiesMod.pdb>")
+    endif()
+
 	target_compile_definitions("SokuLobbiesMod" PRIVATE DIRECTINPUT_VERSION=0x0800 _CRT_SECURE_NO_WARNINGS)
+	if (SOKU_SPECTATOR_TEST_CLIENT)
+		target_compile_definitions(SokuLobbiesMod PRIVATE SOKU_SPECTATOR_TEST_CLIENT=1)
+	endif()
 	option(SOKU_RATINGS_DIAGNOSTICS "Enable player rating diagnostic logs in any build configuration" OFF)
 	option(SOKU_CLIENT_PERFORMANCE "Enable bounded asynchronous client frame performance diagnostics" OFF)
 	option(SOKU_RATINGS_NETWORK_PROBE "Run one-time rating HTTPS comparison probes after a transport failure" OFF)
 	target_sources(SokuLobbiesMod PRIVATE src/SokuMod/RatingsNetworkDiagnostics.cpp)
 	target_sources(SokuLobbiesMod PRIVATE src/SokuMod/ClientPerformance.cpp)
 	target_sources(SokuLobbiesMod PRIVATE src/SokuMod/ClientRenderDiagnostics.cpp)
+	target_sources(SokuLobbiesMod PRIVATE src/SokuMod/RooftopFireworksRenderer.cpp src/SokuMod/RooftopFireworksAudio.cpp src/SokuMod/RooftopFireworksAudioWin.cpp)
+	target_link_libraries(SokuLobbiesMod winmm)
 	target_compile_definitions(SokuLobbiesMod PRIVATE $<$<BOOL:${SOKU_CLIENT_PERFORMANCE}>:SOKU_CLIENT_PERFORMANCE=1>)
 	target_link_libraries(SokuLobbiesMod $<$<BOOL:${SOKU_CLIENT_PERFORMANCE}>:psapi>)
 	target_compile_definitions(SokuLobbiesMod PRIVATE
@@ -240,6 +309,10 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
 		SokuLobbiesMod
 		SokuLib
 		shlwapi
+		bcrypt
+		wininet
+		iphlpapi
+		crypt32
 		shell32
 		ws2_32
 		d3dx9
@@ -262,10 +335,20 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "MSVC")
 			src/SokuMod/IniConfig.hpp
 		)
 		add_test(NAME SokuLobbiesIniConfigTests COMMAND SokuLobbiesIniConfigTests)
+        foreach(name simulation timeline show_boundary)
+            add_executable(Fireworks_${name}_Tests tests/fireworks_${name}_tests.cpp)
+            target_include_directories(Fireworks_${name}_Tests PRIVATE src/SokuMod)
+            add_test(NAME Fireworks_${name} COMMAND Fireworks_${name}_Tests)
+            set_tests_properties(Fireworks_${name} PROPERTIES TIMEOUT 120)
+        endforeach()
+
+
 	endif()
 endif()
 
 
-SET(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
-SET(CMAKE_MODULE_LINKER_FLAGS_RELEASE "${CMAKE_MODULE_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
-SET(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
+if (MSVC)
+	SET(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
+	SET(CMAKE_MODULE_LINKER_FLAGS_RELEASE "${CMAKE_MODULE_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
+	SET(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
+endif()

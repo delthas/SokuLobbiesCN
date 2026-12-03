@@ -116,6 +116,7 @@ private:
 	SokuLib::DrawUtils::Sprite _playing;
 	SokuLib::DrawUtils::Sprite _error;
 	char *_errorMsg = nullptr;
+	bool _errorIsStatus = false;
 	std::mutex _errorMutex;
 	std::array<SokuLib::DrawUtils::Sprite, sizeof(_spritesPaths) / sizeof(*_spritesPaths) + 3> _sprites;
 	std::vector<std::unique_ptr<Object>> _topOverlay;
@@ -126,7 +127,7 @@ private:
 	unsigned _overlayTimer = 0;
 	bool _selection = false;
 	bool _selected = false;
-	bool _spectator = false;
+	bool _spectator = true; // Open Playing first; left/right still switches to Hosting.
 	unsigned _hostSelect = 0;
 	unsigned _hostOffset = 0;
 	unsigned _playOffset = 0;
@@ -153,6 +154,7 @@ public:
 	SmallHostlist(float ratio, SokuLib::Vector2i pos, SokuLib::MenuConnect *parent);
 	~SmallHostlist();
 	void requestStop();
+	void showStatusError(const std::string &message);
 	bool isStopped() const;
 	bool update();
 	void render();

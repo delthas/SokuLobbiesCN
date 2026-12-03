@@ -22,6 +22,7 @@
 #include "createUTFTexture.hpp"
 #include "ipv6map_extern.hpp"
 #include "getPublicIp.hpp"
+#include "PublicIpLookupState.hpp"
 
 #define CRenderer_Unknown1 ((void (__thiscall *)(int, int))0x404AF0)
 #define runOnUI(fct) this->_queueUi(fct)
@@ -137,24 +138,29 @@ LobbyMenu::LobbyMenu(SokuLib::MenuConnect *parent) :
 	this->_customizeSeat.rect.width = this->_customizeSeat.getSize().x;
 	this->_customizeSeat.rect.height = this->_customizeSeat.getSize().y;
 
+	// Start from safe defaults, then try to load persisted settings.
+	this->_loadedSettings.settings.hostPref = Lobbies::HOSTPREF_NO_PREF;
+	this->_loadedSettings.player = Lobbies::PlayerCustomization{};
+
 	std::ifstream s{folder / "settings.dat", std::ifstream::binary};
 
 	if (s) {
 		char version;
+		Lobbies::LobbySettings fileSettings{};
+		Lobbies::PlayerCustomization filePlayer{};
 
-		s.read(&version, 1);
-		s.read((char *)&this->_loadedSettings.settings, sizeof(this->_loadedSettings.settings));
-		s.read((char *)&this->_loadedSettings.player, sizeof(this->_loadedSettings.player));
-	} else {
-		this->_loadedSettings.settings.hostPref = Lobbies::HOSTPREF_NO_PREF;
-		this->_loadedSettings.player.title = 0;
-		this->_loadedSettings.player.avatar = 0;
-		this->_loadedSettings.player.head = 0;
-		this->_loadedSettings.player.body = 0;
-		this->_loadedSettings.player.back = 0;
-		this->_loadedSettings.player.env = 0;
-		this->_loadedSettings.player.feet = 0;
+		if (s.read(&version, 1) &&
+			s.read((char *)&fileSettings, sizeof(fileSettings)) &&
+			s.read((char *)&filePlayer, sizeof(filePlayer))) {
+			this->_loadedSettings.settings = fileSettings;
+			this->_loadedSettings.player = filePlayer;
+		}
 	}
+
+	if (lobbyData && !lobbyData->avatars.empty() && this->_loadedSettings.player.avatar >= lobbyData->avatars.size())
+		this->_loadedSettings.player.avatar = 0;
+
+	this->_showcases.resize(lobbyData->avatars.size());
 
 	_refreshName();
 	// For now, we get the stuff from the INI
@@ -201,6 +207,8 @@ LobbyMenu::LobbyMenu(SokuLib::MenuConnect *parent) :
 	this->_unlock.rect.height = this->_unlock.texture.getSize().y;
 
 	_connectionSettings = _loadedSettings;
+	_hiddenLobbies = std::make_unique<HiddenLobbyStore>(folder / L"hidden-lobbies.txt");
+	this->_getPublicIpThread = std::thread(&LobbyMenu::_runWorker, this, &LobbyMenu::_publicIpLoop, "public IP lookup");
 	if (hasIpv6Map())
 		this->_getIpv6Thread = std::thread(&LobbyMenu::_runWorker, this, &LobbyMenu::_ipv6Loop, "IPv6 lookup");
 	this->_netThread = std::thread(&LobbyMenu::_runWorker, this, &LobbyMenu::_netLoop, "lobby ping");
@@ -248,9 +256,28 @@ void LobbyMenu::_stopWorkers()
 		this->_connectThread.join();
 	if (this->_getIpv6Thread.joinable())
 		this->_getIpv6Thread.join();
+	if (this->_getPublicIpThread.joinable())
+		this->_getPublicIpThread.join();
 }
 
 void LobbyMenu::_ipv6Loop() { getIpv6Loop(_open); }
+
+void LobbyMenu::_publicIpLoop()
+{
+	while (_open) {
+		try {
+			auto address = getMyIp(&_open);
+			std::lock_guard<std::mutex> lock(_publicIpMutex);
+			_publicIp = std::move(address);
+			return;
+		} catch (const std::exception &error) {
+			if (!_open) return;
+			printf("Public IP lookup deferred; lobby connections continue: %s\n", error.what());
+		}
+		for (unsigned i = 0; i < 300 && _open; ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+}
 
 void LobbyMenu::_runWorker(void (LobbyMenu::*work)(), const char *label) noexcept
 {
@@ -264,16 +291,30 @@ void LobbyMenu::_runWorker(void (LobbyMenu::*work)(), const char *label) noexcep
 
 void LobbyMenu::_netLoop()
 {
+	using Clock = std::chrono::steady_clock;
+	auto nextAll = Clock::time_point{};
+	bool wasActive = false;
 	while (this->_open) {
+		const auto now = Clock::now();
+		const bool active = _active.load();
+		const bool all = now >= nextAll || active != wasActive;
+		if (all)
+			nextAll = now + (active ? std::chrono::seconds(6) : std::chrono::seconds(30));
+		wasActive = active;
 		Lobbies::PacketPing ping;
 
 		{
-		std::lock_guard<std::mutex> lock(this->_connectionsMutex);
-		for (auto &c : this->_connections)
-			if (c->c && c->c->hasConnected() && !c->c->isInit() && c->c->isConnected())
-				c->c->send(&ping, sizeof(ping));
+			std::lock_guard<std::mutex> lock(this->_connectionsMutex);
+			const auto selected = active ? _selectedLobby.lock() : nullptr;
+			for (auto &c : this->_connections) {
+				if ((all || c == selected || !c->listPingSent) && c->c && c->c->hasConnected() &&
+					!c->c->isInit() && c->c->isConnected()) {
+					c->c->send(&ping, sizeof(ping));
+					c->listPingSent = true;
+				}
+			}
 		}
-		for (int i = 0; i < 20 && this->_open; i++)
+		for (int i = 0; i < 20 && this->_open && _active.load() == active; i++)
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 }
@@ -448,19 +489,26 @@ bool LobbyMenu::_joinLobbyUpdate()
 		return true;
 	}
 	std::unique_lock<std::mutex> connectionsLock(this->_connectionsMutex);
+	std::vector<std::shared_ptr<Entry>> visible;
+	for (const auto &entry : _connections) if (!entry->hidden) visible.push_back(entry);
+	const auto previous = _selectedLobby.lock();
+	const auto selected = std::find(visible.begin(), visible.end(), previous);
+	const bool selectionRemoved = previous && selected == visible.end();
+	_lobbyCtr = selected != visible.end() ? static_cast<int>(selected-visible.begin()) : 0;
 	if (std::abs(SokuLib::inputMgrs.input.verticalAxis) == 1 || (std::abs(SokuLib::inputMgrs.input.verticalAxis) > 36 && std::abs(SokuLib::inputMgrs.input.verticalAxis) % 6 == 0)) {
 		if (SokuLib::inputMgrs.input.verticalAxis < 0) {
-			this->_lobbyCtr += this->_connections.size();
+			this->_lobbyCtr += visible.size();
 			this->_lobbyCtr--;
 		} else
 			this->_lobbyCtr++;
-		if (!this->_connections.empty())
-			this->_lobbyCtr %= this->_connections.size();
+		if (!visible.empty())
+			this->_lobbyCtr %= visible.size();
 		playSound(0x27);
 	}
-	if (SokuLib::inputMgrs.input.a == 1) {
-		if (this->_lobbyCtr < this->_connections.size() && this->_connections[this->_lobbyCtr]->c && this->_connections[this->_lobbyCtr]->c->isConnected()) {
-			auto c = this->_connections[this->_lobbyCtr];
+	if (!visible.empty()) _selectedLobby = visible[_lobbyCtr]; else _selectedLobby.reset();
+	if (SokuLib::inputMgrs.input.a == 1 && !selectionRemoved) {
+		if (this->_lobbyCtr < visible.size() && visible[this->_lobbyCtr]->c && visible[this->_lobbyCtr]->c->isConnected()) {
+			auto c = visible[this->_lobbyCtr];
 			auto selected = c->c;
 			connectionsLock.unlock(); // Do not construct a menu while holding the list lock.
 
@@ -609,19 +657,22 @@ int LobbyMenu::onRender()
 		this->_ui.draw();
 		{
 		std::lock_guard<std::mutex> lock(this->_connectionsMutex);
-		if (this->_menuState == 1)
-			displaySokuCursor({312, static_cast<int>(120 + this->_lobbyCtr * 16)}, {220, 16});
+		int row = 0;
 		for (int i = 0; i < this->_connections.size(); i++) {
 			auto &connection = *this->_connections[i];
+			if (connection.hidden) continue;
+			if (_menuState == 1 && _selectedLobby.lock() == _connections[i])
+				displaySokuCursor({312, 120 + row * 16}, {220, 16});
 
-			connection.name.setPosition({312, 120 + i * 16});
+			connection.name.setPosition({312, 120 + row * 16});
 			connection.name.draw();
-			connection.playerCount.setPosition({static_cast<int>(619 - connection.playerCount.getSize().x), 120 + i * 16});
+			connection.playerCount.setPosition({static_cast<int>(619 - connection.playerCount.getSize().x), 120 + row * 16});
 			connection.playerCount.draw();
 			if (!connection.first) {
-				(connection.passwd ? this->_lock : this->_unlock).setPosition({292, 120 + i * 16});
+				(connection.passwd ? this->_lock : this->_unlock).setPosition({292, 120 + row * 16});
 				(connection.passwd ? this->_lock : this->_unlock).draw();
 			}
+			++row;
 		}
 		}
 		(this->*_renderCallbacks[this->_menuState])();
@@ -860,8 +911,9 @@ void LobbyMenu::_masterServerLoop()
 				};
 				runOnUI(([this, fct, reason = std::string(e.what())] {
 					_lastError = reason;
-					activated = !activated;
-					_open = false;
+					// The native connection menu still owns this LobbyMenu.
+					// Closing it here returns false to the title scene.
+					activated = false;
 					playSound(0x28);
 					fct();
 				}));
@@ -908,6 +960,9 @@ void LobbyMenu::_masterServerLoop()
 					return e->ip == elem.second && e->port == elem.first;
 				}) == this->_connections.end()) {
 					this->_connections.emplace_back(new Entry{std::shared_ptr<Connection>(), elem.second, elem.first});
+					const auto restoredHidden = _hiddenLobbies->contains(elem.second + ":" + std::to_string(elem.first));
+					this->_connections.back()->hidden = restoredHidden;
+					this->_connections.back()->probe.hidden = restoredHidden;
 
 					auto c = this->_connections.back();
 
@@ -921,8 +976,7 @@ void LobbyMenu::_masterServerLoop()
 			};
 			_queueUi(std::move(applyList), this);
 		} catch (std::exception &e) {
-			if (dynamic_cast<EOFException *>(&e))
-				this->_mainServer.disconnect();
+			this->_mainServer.disconnect();
 			auto error = lobbyTextFromUtf8(e.what());
 			auto fct = [this, error]{
 				setLobbyText(
@@ -934,7 +988,11 @@ void LobbyMenu::_masterServerLoop()
 				this->_loadingHint.texture.destroy();
 				this->_loadingHint.setSize({0, 0});
 			};
-			runOnUI(([this, fct, reason = std::string(e.what())] { _lastError = reason; fct(); }));
+			runOnUI(([this, fct, reason = std::string(e.what())] {
+				_lastError = reason;
+				activated = false;
+				fct();
+			}));
 		}
 	fail:
 		for (int i = 0; i < 100 && this->_open; i++)
@@ -944,8 +1002,6 @@ void LobbyMenu::_masterServerLoop()
 
 void LobbyMenu::_connectLoop()
 {
-	int i = 0;
-
 	while (this->_open) {
 		for (int j = 0; this->_open; j++) {
 			std::shared_ptr<Entry> connection;
@@ -960,32 +1016,51 @@ void LobbyMenu::_connectLoop()
 			auto weak = std::weak_ptr(connection);
 
 			try {
-				if (!transport || !transport->isConnected()) {
-					if (i != 0 && !connection->first)
+				std::string publicIp;
+				{ std::lock_guard<std::mutex> lock(_publicIpMutex); publicIp = _publicIp; }
+				const auto ip = preferredLobbyAddress(connection->ip, publicIp, connection->redirectIpForLocalServer);
+				const bool routeChanged = !connection->connectIp.empty() && connection->connectIp != ip;
+				const auto now = LobbyProbe::Clock::now();
+				const auto key = connection->ip + ":" + std::to_string(connection->port);
+				auto &probe = connection->probe;
+				if (routeChanged) probe.pending = false;
+				if (probe.pending) {
+					const auto info = transport ? transport->getLobbyInfo() : Connection::LobbyInfo{};
+					const bool responsive = transport && transport->hasConnected() && transport->isConnected() &&
+						(!info.name.empty() || info.maxPlayers != 0);
+					if (responsive) {
+						if (probe.finish(true, now)) _hiddenLobbies->update(key, false);
+					} else if (!transport || !transport->isConnected() || probe.expired(now)) {
+						if (transport && transport->isConnected()) transport->error("Lobby information request timed out");
+						if (probe.finish(false, now)) _hiddenLobbies->update(key, true);
+						connection->hidden = probe.hidden;
+					}
+				}
+				if (routeChanged || !transport || !transport->isConnected()) {
+					if (!routeChanged && !probe.due(now))
 						continue;
 					connection->first = false;
 
 					auto fct = [connection]{
+						if (connection->hidden) return;
 						setLobbyText(connection->name, chineseLanguage ? L"\u6B63\u5728\u8FDE\u63A5\u5927\u5385..." : L"Connecting to lobby...", 16, {300, 74});
 						connection->name.tint = SokuLib::Color{0xFF, 0xFF, 0x00, 0xFF};
 					};
 					runOnUI(fct);
 
-					// for local lobby server
-					std::string ip = connection->ip;
-					try {
-						if (connection->ip == getMyIp(&this->_open))
-							ip = connection->redirectIpForLocalServer;
-					} catch (std::exception &e) {
-						printf("Failed to get public IP, skipping local redirect: %s\n", e.what());
-					}
 					if (!this->_open)
 						break;
 					Player settings;
 					{ std::lock_guard<std::mutex> lock(_settingsMutex); settings = _connectionSettings; }
 					transport = std::make_shared<Connection>(ip, connection->port, settings);
+					connection->connectIp = ip;
 					std::shared_ptr<Connection> retired;
-					{ std::lock_guard<std::mutex> lock(_connectionsMutex); retired.swap(connection->c); connection->c = transport; }
+					{
+						std::lock_guard<std::mutex> lock(_connectionsMutex);
+						retired.swap(connection->c);
+						connection->c = transport;
+						connection->listPingSent = false;
+					}
 
 					std::lock_guard<std::mutex> functionMutexGuard(transport->functionMutex);
 					transport->onError = [weak, this](const std::string &msg) {
@@ -995,6 +1070,7 @@ void LobbyMenu::_connectLoop()
 							std::cerr << "Error:" << msg << std::endl;
 							if (!c)
 								return;
+							if (c->hidden) return;
 							c->lastName = msg;
 							c->name.texture.createFromText(c->lastName.c_str(), lobbyData->getFont(16), {300, 74});
 							c->name.setSize({
@@ -1015,6 +1091,7 @@ void LobbyMenu::_connectLoop()
 							std::cerr << "Broadcast: " << msg << std::endl;
 							if (!c)
 								return;
+							if (c->hidden) return;
 							c->lastName = msg;
 							c->name.texture.createFromText(c->lastName.c_str(), lobbyData->getFont(16), {300, 74});
 							c->name.setSize({
@@ -1029,13 +1106,18 @@ void LobbyMenu::_connectLoop()
 						};
 						runOnUI(fct);
 					};
+					probe.begin(now);
 					transport->startThread();
 				}
 
 				auto info = transport->getLobbyInfo();
-				auto fct = [info, connection, transport, this]{
+				const bool responsive = transport->hasConnected() && transport->isConnected() &&
+					(!info.name.empty() || info.maxPlayers != 0);
+				auto fct = [info, connection, transport, responsive, this]{
 					{ std::lock_guard<std::mutex> lock(_connectionsMutex); if (connection->c != transport) return; }
 					if (!transport->isConnected()) return;
+					if (responsive) connection->hidden = false;
+					else if (connection->hidden) return;
 					connection->passwd = info.hasPwd;
 					if (connection->lastName != info.name) {
 						SokuLib::Vector2i size;
@@ -1075,6 +1157,7 @@ void LobbyMenu::_connectLoop()
 					break;
 				auto ptr = std::string(e.what());
 				auto fct = [ptr, connection]{
+					if (connection->hidden) return;
 					connection->lastName.clear();
 					connection->lastPlayerCount = {0, 0};
 					connection->name.texture.createFromText(ptr.c_str(), lobbyData->getFont(16), {300, 74});
@@ -1095,7 +1178,6 @@ void LobbyMenu::_connectLoop()
 		if (!this->_open)
 			break;
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
-		i = (i + 1) % 200;
 	}
 }
 
@@ -1187,6 +1269,16 @@ void LobbyMenu::_renderAvatarCustomText()
 void LobbyMenu::_renderCustomAvatarPreview()
 {
 	auto &avatar = lobbyData->avatars[this->_loadedSettings.player.avatar];
+
+	// The lobby also draws this sprite, using the current camera zoom.
+	const auto sheet = avatar.sprite.texture.getSize();
+	avatar.sprite.rect.width = sheet.x / avatar.nbAnimations;
+	avatar.sprite.rect.height = sheet.y / 2;
+	avatar.sprite.setSize({
+		static_cast<unsigned>(avatar.sprite.rect.width * avatar.scale),
+		static_cast<unsigned>(avatar.sprite.rect.height * avatar.scale)
+	});
+	avatar.sprite.tint = SokuLib::Color::White;
 
 	avatar.sprite.setPosition({
 		455 - static_cast<int>(avatar.sprite.getSize().x / 2),

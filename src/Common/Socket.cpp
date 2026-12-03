@@ -272,7 +272,7 @@ std::string Socket::readUntilEOF() {
 		}
 		result.reserve(result.size() + bytes + 1);
 		result.insert(result.end(), buffer, buffer + bytes);
-		if (bytes < sizeof(buffer))
+		if (bytes < static_cast<int>(sizeof(buffer)))
 			return result;
 	}
 }

@@ -58,15 +58,19 @@ private:
 	void _initMessageEditor();
 	void _refreshMessageValue(unsigned index);
 	void _openMessageEditor(unsigned index);
-	void _updateMessageEditor();
+	void _updateMessageEditor(bool back, bool accept);
 	void _renderMessageEditor();
 	void _refreshRatingSettings();
-	void _updateRatingSettings();
+	void _updateRatingSettings(bool back, bool accept);
 	void _renderRatingSettings();
 	void _updateChatKeyCapture();
 	void _refreshLanguage();
+	int _process(bool back, bool accept);
 
 public:
+	int processInLobby(bool back, bool accept);
+	bool hasActiveInput() const;
+	void refreshFromConfig();
 	explicit OptionsMenu(LobbyMenu *parent);
 	~OptionsMenu() override;
 	void _() override;

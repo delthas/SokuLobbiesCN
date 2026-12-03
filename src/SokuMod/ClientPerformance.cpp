@@ -26,7 +26,7 @@ namespace {
 		"swap_present", "present_ex", "reset", "reset_ex", "device_sample"};
 	const char *gaugeNames[] = {"players", "chat_messages", "chat_fragments", "name_textures", "text_bubbles", "emote_bubbles",
 		"rating_cards", "pending_names", "pending_bubbles", "pending_removals", "inbox_frames", "inbox_bytes",
-		"send_bytes", "connections", "rating_pending", "rating_cache", "pending_name_queue", "pending_bubble_queue", "rating_textures",
+		"send_bytes", "connections", "rating_pending", "rating_cache", "pending_name_queue", "pending_bubble_queue", "rating_textures", "retired_hostlists",
 		"present_hook", "device_state_hresult_u32", "software_vp", "device_flags", "viewport_width", "viewport_height", "text_d3d9ex",
 		"swap_present_hook", "reset_hook", "present_ex_hook", "reset_ex_hook", "device_epoch", "swap_epoch",
 		"swap_effect", "back_buffers", "presentation_interval", "windowed"};

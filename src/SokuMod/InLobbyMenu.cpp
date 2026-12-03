@@ -16,13 +16,16 @@
 #include <sstream>
 #include <cwctype>
 #include <array>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include "InLobbyMenu.hpp"
+#include "HostPublicationPolicy.hpp"
 #include "ClientChatLog.hpp"
 #include "LobbyData.hpp"
 #include "data.hpp"
 #include "SmallHostlist.hpp"
+#include "SpectatorMatch.hpp"
 #include "encodingConverter.hpp"
 #include "createUTFTexture.hpp"
 #include "integration.hpp"
@@ -34,6 +37,9 @@
 #include "Utf8Name.hpp"
 #include "ClientPerformance.hpp"
 #include "NearbyRatingCards.hpp"
+#include "OptionsMenu.hpp"
+#include "LobbyNetwork.hpp"
+#include "OpponentChat.hpp"
 
 #define CHAT_CHARACTER_LIMIT 512
 #define BOX_TEXTURE_SIZE {0x2000, 30}
@@ -50,6 +56,14 @@
 #define EMOTE_PICKER_PAGE_SIZE (EMOTE_PICKER_COLUMNS * EMOTE_PICKER_ROWS)
 
 static constexpr auto TEXT_BUBBLE_LIFETIME = std::chrono::milliseconds(10000);
+static constexpr auto SPECTATOR_CONNECT_TIMEOUT = std::chrono::seconds(6);
+
+static long long spectatorClockMilliseconds()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()
+	).count();
+}
 
 #define DEBUG_COLOR 0x404040
 
@@ -70,6 +84,14 @@ static std::mutex ptrMutex;
 static std::mt19937 random;
 
 namespace {
+float gameSeGain()
+{
+    // TH123 1.10a: the SE setter (0x0043E230) writes the linear gain
+    // to the SE manager (0x0089F9F8 + 0x450). VolumeChanger calls this setter too.
+    constexpr std::uintptr_t seGainAddress = 0x0089FE48;
+    const float gain = *reinterpret_cast<const volatile float *>(seGainAddress);
+    return gain >= 0.f && gain <= 1.f ? gain : 0.f;
+}
 	std::wstring ratingCharacterName(const std::string &code) {
 		static const std::map<std::string, std::wstring> names = {
 			{"reimu", L"灵梦"}, {"marisa", L"魔理沙"}, {"sakuya", L"咲夜"}, {"alice", L"爱丽丝"},
@@ -188,8 +210,8 @@ static std::string localizeKickReason(const std::string &reason)
 
 static std::string localizeLobbyMessage(const std::string &message)
 {
-	// Older block-enabled servers use this compatibility response specifically
-	// when a player is rejected by an opponent's blacklist.
+	// Older block-aware servers use this compatibility response for clients
+	// rejected by the machine owner. It is specific to blacklist rejection.
 	if (
 		message == "Unable to join this arcade machine." ||
 		message == "无法加入该对战机。\nUnable to join this arcade machine."
@@ -455,6 +477,7 @@ static std::optional<LRESULT> handleLobbyWindowMessage(const HWND hWnd, UINT uMs
 			true,
 			(lParam & (1u << 30)) != 0
 		);
+		if (wParam == VK_F1 || wParam == VK_F2) return 0;
 		BYTE keyboardState[256];
 		GetKeyboardState(keyboardState);
 		activeMenu->keyBufferUsed = ToUnicode(
@@ -474,7 +497,8 @@ static std::optional<LRESULT> handleLobbyWindowMessage(const HWND hWnd, UINT uMs
 		}
 		if (
 			wParam < sizeof(activeMenu->keysPressed) / sizeof(*activeMenu->keysPressed) &&
-			wParam != VK_ESCAPE && wParam != VK_F1 && wParam != VK_F2
+			wParam != VK_ESCAPE && wParam != VK_F1 &&
+			(!activeMenu->isShortcutPanelOpen() || (lParam & (1u << 30)) == 0)
 		) {
 			std::lock_guard<std::mutex> lock_(activeMenu->keyTimersMutex);
 			activeMenu->keysPressed[wParam] = true;
@@ -549,7 +573,11 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 	_menu(menu)
 {
 	LobbyPreparationTimer preparationTimer{"lobby-constructor"};
+    _rooftopFireworksEnabled=GetPrivateProfileIntW(L"RooftopFireworks",L"Enabled",1,profilePath)!=0;
+    _rooftopSoundEnabled=GetPrivateProfileIntW(L"RooftopFireworks",L"SoundEnabled",1,profilePath)!=0;
+
 	ClientConstructionGuard rollback([this]() noexcept {
+		_hostRegistrations.stop();
 		_disconnected = true;
 		_messageBoxStop = true;
 		_finishShutdown();
@@ -675,6 +703,7 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 	this->_callbacksInstalled = true;
 	this->_connection->onDisconnect = [this]{
 		this->_disconnected = true;
+		_hostRegistrations.cancel();
 	};
 	this->_connection->onPlayerJoin = [this](const Player &r){
 		{
@@ -691,6 +720,8 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 		}
 		{
 			std::lock_guard<std::mutex> lock(this->_recentOpponentMutex);
+			if (this->_chatOpponent && this->_chatOpponent->id == r.id)
+				this->_chatOpponent.reset(); // The server can reuse an ID, even with the same name.
 			if (this->_recentOpponent && this->_recentOpponent->playerName == r.name) {
 				this->_recentOpponent->matchActive = false;
 				this->_recentOpponent->expiresAt = std::chrono::steady_clock::now() + std::chrono::minutes(5);
@@ -700,13 +731,8 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 		this->_queuePlayerRemoval(r.id);
 	};
 	this->_connection->onConnect = [this](const Lobbies::PacketOlleh &r){
-		if (!lobbyData || !validClientIndex(r.bg, lobbyData->backgrounds.size()))
-			throw std::runtime_error(chineseLanguage ? "大厅背景编号无效，请检查客户端素材版本。" : "Invalid lobby background; check the client assets version.");
 		auto &bg = lobbyData->backgrounds[r.bg];
-		if (!validClientIndex(static_cast<size_t>(bg.startPlatform), bg.platforms.size()) ||
-			(!bg.arcades.empty() && lobbyData->arcades.skins.size() < 2) ||
-			(!bg.elevators.empty() && lobbyData->elevators.empty()))
-			throw std::runtime_error(chineseLanguage ? "大厅背景素材不完整。" : "Incomplete lobby background assets.");
+		auto &arcades = lobbyData->arcadesFor(r.bg);
 		int id = 0;
 
 		this->_machines.reserve(bg.arcades.size());
@@ -715,15 +741,15 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 				this->_machines.emplace_back(
 					UINT32_MAX,
 					arcade.pos,
-					&lobbyData->arcades.hostlist,
-					lobbyData->arcades.skins[0]
+					&arcades.hostlist,
+					arcades.skins[0]
 				);
 			else
 				this->_machines.emplace_back(
 					id,
 					arcade.pos,
-					&lobbyData->arcades.intro,
-					lobbyData->arcades.skins[1]
+					&arcades.intro,
+					arcades.skins[1]
 				);
 			id++;
 		}
@@ -734,14 +760,21 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 				id++,
 				elevator.pos,
 				elevator,
-				lobbyData->elevators[elevator.skin < lobbyData->elevators.size() ? elevator.skin : 0]
+				lobbyData->elevators[elevator.skin]
 			);
 		this->_background = r.bg;
+		this->_currentPlatform = bg.startPlatform;
 		this->_connection->getMe()->pos.x = bg.startX;
 		this->_connection->getMe()->pos.y = bg.platforms[bg.startPlatform].pos.y;
 
 		this->_roomName = std::string(r.name, strnlen(r.name, sizeof(r.name)));
+        _rooftopFireworksTimeline.setRoom(_roomName+"#"+std::to_string(r.bg));
+        _rooftopFireworksAudio.stop(); _fireworksState={}; _fireworksActive=false;
 		this->_lobbyIdentity = std::string(servHost) + ":" + std::to_string(servPort) + "/" + this->_roomName;
+		{
+			std::lock_guard<std::mutex> lock(this->_recentOpponentMutex);
+			this->_chatOpponent.reset();
+		}
 		this->_restoreRecentOpponent();
 		this->_restoreRecentPlayerSelections();
 		this->_queuePlayerName(r.id, std::string(r.realName, strnlen(r.realName, sizeof(r.realName))));
@@ -766,9 +799,48 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 		this->_openMessageBox(23, localizeLobbyMessage(msg), chineseLanguage ? "服务器通知" : "Notification from server", MB_ICONINFORMATION);
 	};
 	this->_connection->onMsg = [this](int32_t channel, int32_t player, const std::string &msg, const std::string &senderName){
+        if(player==0 && msg.find("__fwcap")!=std::string::npos && msg.find("Unknown command")!=std::string::npos) return;
+		if (channel == OpponentChat::Channel) {
+			uint32_t id;
+			std::string name;
+			const auto me = this->_connection->getMe();
+			if (player == 0 && me && OpponentChat::decode(msg, id, name) && id != me->id) {
+				std::lock_guard<std::mutex> lock(this->_recentOpponentMutex);
+				this->_chatOpponent = ChatOpponent{id, std::move(name)};
+			}
+			return;
+		}
+		if (player == 0 && msg.find("__oppchatcap") != std::string::npos &&
+			(msg.find("Unknown command") != std::string::npos || msg.find("未知指令") != std::string::npos))
+			return;
+        if(channel==LobbyNetwork::Channel) {
+            if (player!=0) return;
+            if (msg.compare(0,2,"Q ")==0) {
+                std::istringstream batch(msg.substr(2));
+                const auto now=std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(_networkMutex);
+                uint32_t id;
+                unsigned grade;
+                char separator;
+                while (batch>>id>>separator>>grade && separator==':' && grade>=1 && grade<=3)
+                    _networkStatuses[id]={grade,now};
+            }
+            return;
+        }
+        if(player==0 && msg.find("__netcap")!=std::string::npos &&
+            (msg.find("Unknown command")!=std::string::npos || msg.find("未知指令")!=std::string::npos)) return;
+        if(channel==FireworksControl::Channel) {
+            FireworksControl::State state;
+            if(player==0 && FireworksControl::State::parse(msg,state) && state.serial>=_fireworksState.serial) {
+                if(state.serial!=_fireworksState.serial) { _rooftopFireworksTimeline.reset(); _rooftopFireworksAudio.stop(); }
+                _fireworksState=state; _fireworksActive=false;
+            }
+            return;
+        }
 		if (channel == Lobbies::BLOCKLIST_CONTROL_CHANNEL && msg == "BLOCKCAP1") {
-			// Synchronization is sent optimistically for compatibility with older
-			// block-enabled servers which do not return BLOCKCAP1.
+			// New servers explicitly acknowledge the feature. The sync has already
+			// been sent optimistically for compatibility with older block-enabled
+			// servers which implement the commands but not the capability reply.
 			this->_serverBlocklistSupported = true;
 			return;
 		}
@@ -812,32 +884,15 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 		this->_showEmoteBubble(player, msg);
 		this->_showTextBubble(player, msg, privateMessage);
 		std::optional<unsigned> colorOverride;
-		bool opponentDisconnected = false;
-		bool opponentJoined = false;
 		bool opponentMessage = false;
-		// The connection supplies the current sender name under its player lock.
-		// Do not call getPlayers() here: this callback runs with that lock held.
-		if (privateMessage)
-			colorOverride = opponentChatColor;
 		{
 			std::lock_guard<std::mutex> lock(this->_recentOpponentMutex);
-			if (this->_recentOpponent) {
-				auto now = std::chrono::steady_clock::now();
-				bool highlighted = this->_recentOpponent->matchActive || now < this->_recentOpponent->expiresAt;
-				if (highlighted && !senderName.empty() && senderName == this->_recentOpponent->playerName) {
-					colorOverride = opponentChatColor;
-					opponentMessage = true;
-				}
-				if (player == 0) {
-					auto joinMessage = this->_recentOpponent->playerName + " has joined the lobby.";
-					auto disconnectPrefix = this->_recentOpponent->playerName + " has disconnected";
-					auto kickedPrefix = this->_recentOpponent->playerName + " has been kicked:";
-					opponentJoined = msg == joinMessage;
-					opponentDisconnected = msg.compare(0, disconnectPrefix.size(), disconnectPrefix) == 0 ||
-						msg.compare(0, kickedPrefix.size(), kickedPrefix) == 0;
-					if (highlighted && (opponentJoined || opponentDisconnected))
-						colorOverride = opponentChatColor;
-				}
+			if (this->_chatOpponent && player != 0 &&
+				this->_chatOpponent->id == static_cast<uint32_t>(player) &&
+				this->_chatOpponent->name == senderName &&
+				(this->_chatOpponent->active || std::chrono::steady_clock::now() < this->_chatOpponent->expiresAt)) {
+				colorOverride = opponentChatColor;
+				opponentMessage = true;
 			}
 		}
 		const auto me = this->_connection->getMe();
@@ -867,19 +922,26 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 			endsWith(" has disconnected") ||
 			msg.find(" has been kicked:") != std::string::npos
 		);
-		if (chatPopupMode != CHAT_POPUP_NEVER && !playerPresenceMessage)
+		const bool spectating =
+			SokuLib::sceneId == SokuLib::SCENE_LOADINGWATCH ||
+			SokuLib::sceneId == SokuLib::SCENE_BATTLEWATCH ||
+			SokuLib::newSceneId == SokuLib::SCENE_LOADINGWATCH ||
+			SokuLib::newSceneId == SokuLib::SCENE_BATTLEWATCH;
+		if (chatPopupMode != CHAT_POPUP_NEVER && !playerPresenceMessage && !spectating)
 			playSound(49);
 		this->_addMessageToList(channel, player, localizeLobbyMessage(msg), colorOverride, autoPopup);
-		if (opponentDisconnected) {
-			std::lock_guard<std::mutex> lock(this->_recentOpponentMutex);
-			if (this->_recentOpponent) {
-				this->_recentOpponent->matchActive = false;
-				this->_recentOpponent->expiresAt = std::chrono::steady_clock::now() + std::chrono::minutes(5);
-			}
-		}
 		this->_saveRecentOpponent();
 	};
 	this->_connection->onConnectRequest = [this](const std::string &ip, unsigned short port, bool spectate){
+        if (spectate && !_skipSpectatorRouteLookup) {
+            // Packet callbacks run with Connection's player mutex held.
+            // Never query getPlayers() or re-enter connection callbacks here.
+            ++_spectatorRouteTicket;
+            _spectatorRouteRequest = std::make_pair(ip, port);
+            return;
+        }
+        if (!spectate) { ++_spectatorRouteTicket; _spectatorRouteRequest.reset(); }
+		_hostRegistrations.cancel();
 		printf("onConnectRequest %s %u %s\n", ip.c_str(), port, spectate ? "true" : "false");
 		playSound(57);
 		if (!checkIp(ip)) {
@@ -904,16 +966,22 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 		this->_addMessageToList(DEBUG_COLOR, 0, "Connecting to " + ip + ":" + std::to_string(port) + (spectate ? " as spectator" : " as a player"));
 #endif
 		if (spectate)
+		{
 			this->_connection->getMe()->battleStatus = Lobbies::BATTLE_STATUS_SPECTATING;
+			this->_spectatorConnectStartedMs = spectatorClockMilliseconds();
+			this->_spectatorConnectPending = true;
+		}
 		else
 			this->_connection->getMe()->battleStatus = Lobbies::BATTLE_STATUS_PLAYING;
 
 		Lobbies::PacketBattleStatusUpdate packet{0, this->_connection->getMe()->battleStatus};
 
 		this->_connection->send(&packet, sizeof(packet));
+		_rooftopFireworksAudio.stop(); _fireworksActive=false;
 		this->_parent->joinHost(ip.c_str(), port, spectate);
 	};
 	this->_connection->onHostRequest = [this]{
+		_rooftopFireworksAudio.stop(); _fireworksActive=false;
 		if (SokuLib::sceneId != SokuLib::SCENE_TITLE)
 			return hostPort;
 
@@ -927,7 +995,7 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 		return hostPort;
 	};
 	this->_connection->onArcadeEngage = [this](const Player &p, uint32_t id){
-		if (id >= this->_machines.size() - 1)
+		if (id >= this->_machines.size())
 			return;
 		const auto previous = _arcadeMembership.machineOf(p.id);
 		if (!_arcadeMembership.enter(p.id, id)) return;
@@ -938,17 +1006,20 @@ InLobbyMenu::InLobbyMenu(LobbyMenu *menu, SokuLib::MenuConnect *parent, const st
 			this->_startHosting();
 	};
 	this->_connection->onArcadeLeave = [this](const Player &p, uint32_t id){
+		// The spectator-list machine uses a sentinel rather than a regular slot.
+		if (id != UINT32_MAX) {
+			if (id >= this->_machines.size() || !_arcadeMembership.leave(p.id, id)) return;
+			_refreshMachineOccupancy(id);
+		}
 		auto me = this->_connection->getMe();
 		if (me && p.id == me->id) {
+			_hostRegistrations.cancel();
 			Lobbies::PacketBattleStatusUpdate packet{0, Lobbies::BATTLE_STATUS_IDLE};
 
 			this->_currentMachine = nullptr;
 			this->_connection->getMe()->battleStatus = Lobbies::BATTLE_STATUS_IDLE;
 			this->_connection->send(&packet, sizeof(packet));
 		}
-		if (id >= this->_machines.size() - 1 || !_arcadeMembership.leave(p.id, id))
-			return;
-		_refreshMachineOccupancy(id);
 	};
 	this->_connectThread = std::thread(&InLobbyMenu::_runWorker, this, &InLobbyMenu::_connectLoop, "join retry");
 	{
@@ -1012,11 +1083,73 @@ void InLobbyMenu::_runWorker(void (InLobbyMenu::*work)(), const char *label) noe
 	}, [this]() noexcept {
 		_disconnected = true;
 		_messageBoxStop = true;
+		_hostRegistrations.stop();
 	});
+}
+
+void InLobbyMenu::_connectSpectatorEndpoint(const std::string &ip, unsigned short port)
+{
+    _skipSpectatorRouteLookup = true;
+    ClientConstructionGuard restore([this]() noexcept { _skipSpectatorRouteLookup = false; });
+    _connection->onConnectRequest(ip, port, true);
+}
+
+void InLobbyMenu::_beginSpectatorRoute(const std::string &ip, unsigned short port)
+{
+    const auto ticket = ++_spectatorRouteTicket;
+    auto me = _connection->getMe();
+    std::vector<std::string> names;
+    if (me) for (const auto &player : _connection->getPlayers())
+        if (player.machineId == me->machineId && player.id != me->id &&
+            player.battleStatus == Lobbies::BATTLE_STATUS_PLAYING) names.push_back(player.name);
+    std::sort(names.begin(), names.end());
+    if (!me || names.size() != 2 || _spectatorRouteLookup.valid()) {
+        _connectSpectatorEndpoint(ip, port);
+        return;
+    }
+    const auto url = hostlistUrl;
+    const SpectatorRouteResult initial{ticket, me->id, me->machineId, names, ip, port};
+    try {
+        _spectatorRouteLookup = std::async(std::launch::async, [this, url, initial] {
+            auto result = initial;
+            try {
+                auto response = lobbyData->httpRequest(url, "GET", "", 1500L, false, &_spectatorRouteAlive);
+                if (response.size() <= 2 * 1024 * 1024) {
+                    auto endpoint = findSpectatorMatch(nlohmann::json::parse(response), initial.names[0], initial.names[1]);
+                    if (endpoint) { result.ip = endpoint->first; result.port = endpoint->second; }
+                }
+            } catch (const std::exception &e) { printf("Spectator list lookup fallback: %s\n", e.what()); }
+            return result;
+        });
+    } catch (const std::exception &) { _connectSpectatorEndpoint(ip, port); }
+}
+
+void InLobbyMenu::_pollSpectatorRoute()
+{
+    if (_spectatorRouteRequest) {
+        auto request = std::move(*_spectatorRouteRequest);
+        _spectatorRouteRequest.reset();
+        if (!_disconnected && _connection->isInit() && _connection->isConnected())
+            _beginSpectatorRoute(request.first, request.second);
+    }
+    if (!_spectatorRouteLookup.valid() ||
+        _spectatorRouteLookup.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    auto result = _spectatorRouteLookup.get();
+    auto me = _connection->getMe();
+    if (_disconnected || !_connection->isInit() || !_connection->isConnected() || !me || result.ticket != _spectatorRouteTicket ||
+        me->id != result.player || me->machineId != result.machine) return;
+    std::vector<std::string> names;
+    for (const auto &player : _connection->getPlayers())
+        if (player.machineId == me->machineId && player.id != me->id &&
+            player.battleStatus == Lobbies::BATTLE_STATUS_PLAYING) names.push_back(player.name);
+    std::sort(names.begin(), names.end());
+    if (names == result.names) _connectSpectatorEndpoint(result.ip, result.port);
 }
 
 InLobbyMenu::~InLobbyMenu()
 {
+	_spectatorRouteAlive = false;
+	_hostRegistrations.stop();
 	_disconnected = true;
 	_messageBoxStop = true;
 	ClientConstructionGuard cleanup([this]() noexcept { _finishShutdown(); });
@@ -1024,10 +1157,10 @@ InLobbyMenu::~InLobbyMenu()
 		std::lock_guard<std::mutex> lock(ptrMutex);
 		if (activeMenu == this) activeMenu = nullptr;
 	});
-	if (this->_hostlist)
-		this->_hostlist->requestStop();
-	for (auto &hostlist : this->_retiredHostlists)
-		hostlist->requestStop();
+	runClientCleanup("stop spectator lists", [this] {
+		if (_hostlist) _hostlist->requestStop();
+		for (auto &hostlist : _retiredHostlists) hostlist->requestStop();
+	});
 	runClientCleanup("save recent opponent", [this] { _saveRecentOpponent(true); });
 	runClientCleanup("save recent selections", [this] { _saveRecentPlayerSelections(); });
 	runClientCleanup("release lobby IME", [this] {
@@ -1042,6 +1175,12 @@ InLobbyMenu::~InLobbyMenu()
 
 void InLobbyMenu::_finishShutdown() noexcept
 {
+    runClientCleanup("stop rooftop audio",[this] { _rooftopFireworksAudio.stop(); _rooftopFireworksTimeline.reset(); });
+    runClientCleanup("spectator route lookup", [this] {
+        _spectatorRouteAlive = false;
+        if (_spectatorRouteLookup.valid()) _spectatorRouteLookup.wait();
+    });
+	_hostRegistrations.stop();
 	runClientCleanup("unpublish lobby menu", [this] {
 		std::lock_guard<std::mutex> lock(ptrMutex);
 		if (activeMenu == this) activeMenu = nullptr;
@@ -1050,6 +1189,7 @@ void InLobbyMenu::_finishShutdown() noexcept
 	// Do not leave a pending HELLO behind after cancelling menu construction.
 	runClientCleanup("leave lobby", [this] { _connection->disconnect(); });
 	runClientCleanup("host thread join", [this] { if (_hostThread.joinable()) _hostThread.join(); });
+	runClientCleanup("Konni thread join", [this] { if (_konniThread.joinable()) _konniThread.join(); });
 	runClientCleanup("join retry thread join", [this] { if (_connectThread.joinable()) _connectThread.join(); });
 	runClientCleanup("message box thread join", [this] { if (_messageBoxThread.joinable()) _messageBoxThread.join(); });
 	runClientCleanup("return lobby textures", [this] { _returnCachedTextures(); });
@@ -1059,6 +1199,7 @@ void InLobbyMenu::_refreshMachineOccupancy(unsigned id)
 {
 	if (id >= _machines.size()) return;
 	auto &machine = _machines[id];
+	auto &arcades = lobbyData->arcadesFor(this->_background);
 	std::lock_guard<std::mutex> lock(machine.mutex);
 	const auto previous = machine.playerCount;
 	machine.playerCount = _arcadeMembership.count(id);
@@ -1066,15 +1207,15 @@ void InLobbyMenu::_refreshMachineOccupancy(unsigned id)
 	if (machine.playerCount == 0) {
 		machine.animIdle = true;
 		machine.animationCtr = 0;
-		machine.currentAnim = &lobbyData->arcades.intro;
+		machine.currentAnim = &arcades.intro;
 		machine.animation = machine.currentAnim->frameCount ? machine.currentAnim->frameCount - 1 : 0;
 	} else if (machine.playerCount == 1 || previous < 2) {
 		machine.animation = 0;
 		machine.animationCtr = 0;
 		machine.animIdle = false;
-		machine.currentAnim = &lobbyData->arcades.select;
-		if (machine.playerCount >= 2 && !lobbyData->arcades.game.empty())
-			machine.currentAnim = &lobbyData->arcades.game[random() % lobbyData->arcades.game.size()];
+		machine.currentAnim = &arcades.select;
+		if (machine.playerCount >= 2 && !arcades.game.empty())
+			machine.currentAnim = &arcades.game[random() % arcades.game.size()];
 	}
 }
 
@@ -1090,6 +1231,9 @@ void InLobbyMenu::_returnCachedTextures()
 
 void InLobbyMenu::_()
 {
+    ++_spectatorRouteTicket;
+    _spectatorRouteRequest.reset();
+	_hostRegistrations.cancel();
 	*(int *)0x882a94 = 0x16;
 	if (this->_disconnected || !this->_connection->isInit() || !this->_connection->isConnected())
 		return;
@@ -1127,7 +1271,6 @@ int InLobbyMenu::onProcess()
 		return false;
 	try {
 		this->_menu->execUiCallbacks();
-		std::unique_lock<std::mutex> meMutexLock(this->_connection->meMutex);
 		if (!this->_connection->isInit()) {
 			if (!this->_wasConnected) {
 				this->_loadingGear.setRotation(this->_loadingGear.getRotation() + 0.1);
@@ -1137,10 +1280,19 @@ int InLobbyMenu::onProcess()
 				return false;
 		}
 
+		const auto previousShortcuts = this->_shortcuts;
+		this->routePendingHotkeys();
+		const bool shortcutInput = previousShortcuts.visible || this->_shortcuts.visible;
+		const bool pageChanged = previousShortcuts.visible != this->_shortcuts.visible ||
+			previousShortcuts.currentPage() != this->_shortcuts.currentPage() ||
+			previousShortcuts.directQuick != this->_shortcuts.directQuick;
+		this->_updateShortcuts(!pageChanged);
+		if (shortcutInput)
+			SokuLib::inputMgrs.input = {};
+
+		std::unique_lock<std::mutex> meMutexLock(this->_connection->meMutex);
 		auto inputs = SokuLib::inputMgrs.input;
 		auto me = this->_connection->getMe();
-
-		this->routePendingHotkeys();
 		if (this->_translateAnimation) {
 			if (this->_translateAnimation)
 				this->_translate += this->_translateStep;
@@ -1162,11 +1314,28 @@ int InLobbyMenu::onProcess()
 			return true;
 		}
 		this->updateChat(false);
+        _pollSpectatorRoute();
+		if (this->_spectatorConnectPending.load(std::memory_order_relaxed)) {
+			const bool enteredSpectatorScene =
+				SokuLib::sceneId == SokuLib::SCENE_BATTLEWATCH ||
+				SokuLib::newSceneId == SokuLib::SCENE_BATTLEWATCH;
+			if (enteredSpectatorScene)
+				this->_spectatorConnectPending.store(false, std::memory_order_relaxed);
+			else if (spectatorClockMilliseconds() - this->_spectatorConnectStartedMs.load(std::memory_order_relaxed) >=
+				std::chrono::duration_cast<std::chrono::milliseconds>(SPECTATOR_CONNECT_TIMEOUT).count()) {
+				// The native game waits much longer for a dead spectator endpoint.
+				// Route the timeout through the existing connection-failed cleanup.
+				this->_parent->choice = SokuLib::MenuConnect::CHOICE_ASSIGN_IP_CONNECT;
+				this->_parent->subchoice = 10;
+			}
+		}
 		if (this->_parent->choice > 0) {
 			if (this->_parent->subchoice == 5) { //Already Playing
 				this->_parent->notSpectateFlag = !this->_parent->notSpectateFlag;
 				this->_parent->join();
 			} else if (this->_parent->subchoice == 10) { //Connect Failed
+				_hostRegistrations.cancel();
+				const bool spectatorFailure = this->_spectatorConnectPending.exchange(false, std::memory_order_relaxed);
 				Lobbies::PacketArcadeLeave leave{0};
 
 				this->_connection->send(&leave, sizeof(leave));
@@ -1178,13 +1347,19 @@ int InLobbyMenu::onProcess()
 				this->_connection->send(&packet, sizeof(packet));
 				me->battleStatus = Lobbies::BATTLE_STATUS_IDLE;
 				*(*(char **)0x89a390 + 20) = false;
-				this->_addMessageToList(
-					0xFF0000,
-					0,
-					chineseLanguage ?
-						(this->_parent->subchoice == 5 ? "连接对手失败：对方已经开始游戏。" : "连接对手失败：网络连接失败。") :
-						("Failed connecting to opponent: " + std::string(this->_parent->subchoice == 5 ? "They are already playing" : "Connection failed"))
-				);
+				if (spectatorFailure) {
+					auto message = chineseLanguage ? "当前对局无法观战。" : "This match cannot be spectated.";
+					this->_addMessageToList(0xFF0000, 0, message);
+					if (this->_hostlist)
+						this->_hostlist->showStatusError(message);
+				} else
+					this->_addMessageToList(
+						0xFF0000,
+						0,
+						chineseLanguage ?
+							(this->_parent->subchoice == 5 ? "连接对手失败：对方已经开始游戏。" : "连接对手失败：网络连接失败。") :
+							("Failed connecting to opponent: " + std::string(this->_parent->subchoice == 5 ? "They are already playing" : "Connection failed"))
+					);
 				this->_parent->choice = 0;
 				this->_parent->subchoice = 0;
 				messageBox->active = false;
@@ -1211,8 +1386,14 @@ int InLobbyMenu::onProcess()
 
 		auto &bg = lobbyData->backgrounds[this->_background];
 
-		if (SokuLib::inputMgrs.input.changeCard) {
-			int amount = 16;
+		const bool changeCardHeld = SokuLib::inputMgrs.input.changeCard != 0;
+		const bool cameraControlsAllowed = !this->_editingText && !this->_emotePickerOpen && !this->_quickMessageMenuOpen && !shortcutInput;
+		if (cameraControlsAllowed && changeCardHeld && !this->_changeCardHeld)
+			this->_freeCamera = !this->_freeCamera;
+		this->_changeCardHeld = changeCardHeld;
+
+		if (this->_freeCamera) {
+			int amount = 32;
 
 			if (me->dir & 0b1111) {
 				me->dir &= 0b10000;
@@ -1221,8 +1402,10 @@ int InLobbyMenu::onProcess()
 
 				this->_connection->send(&m, sizeof(m));
 			}
-			if (SokuLib::inputMgrs.input.d)
-				amount = 32;
+			if (!cameraControlsAllowed)
+				amount = 0;
+			else if (SokuLib::inputMgrs.input.d)
+				amount = 64;
 			if (SokuLib::inputMgrs.input.horizontalAxis < 0)
 				this->_camera.x -= amount;
 			else if (SokuLib::inputMgrs.input.horizontalAxis > 0)
@@ -1472,6 +1655,7 @@ int InLobbyMenu::onProcess()
 				std::chrono::steady_clock::now() >= this->_nextArcadeActionAt
 			) {
 				Lobbies::PacketArcadeLeave l{0};
+				_hostRegistrations.cancel();
 				Lobbies::PacketBattleStatusUpdate p{0, Lobbies::BATTLE_STATUS_IDLE};
 
 				this->_nextArcadeActionAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -1549,7 +1733,7 @@ int InLobbyMenu::onProcess()
 		}
 
 		this->_connection->updatePlayers(lobbyData->avatars);
-		if (SokuLib::inputMgrs.input.changeCard == 0)
+		if (!this->_freeCamera)
 			this->_camera = me->pos;
 		if (this->_connection->isInit() && !this->_translateAnimation) {
 			if (this->_camera.x < 320)
@@ -1565,11 +1749,22 @@ int InLobbyMenu::onProcess()
 		this->_playersById.reserve(this->_playersCopy.size());
 		for (const auto &player : this->_playersCopy)
 			this->_playersById.emplace(player.id, &player);
+		this->_updateNetworkSignal();
 		this->_updateRelativeRatingTarget();
 		this->_playersInsideElevator.clear();
 		this->_playersInsideElevator.reserve(this->_insideElevator.size());
 		this->_playersInsideElevator.insert(this->_insideElevator.begin(), this->_insideElevator.end());
 		this->_updateRecentOpponent();
+        const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        _fireworksActive=SokuLib::sceneId==SokuLib::SCENE_TITLE && _rooftopFireworksEnabled && bg.rooftopFireworks && _fireworksState.active(now);
+        if(_fireworksActive) {
+            const auto elapsed=now-_fireworksState.start;
+            const auto clock=_fireworksState.start-_fireworksState.start%RooftopFX::SharedTimeline::kSegmentMilliseconds+elapsed;
+            _rooftopFireworksTimeline.update(_rooftopFireworks,clock);
+            const auto listener=_connection->getMe()->pos;
+            const auto scene = bg.mansionV2 ? RooftopFX::MansionV2Lighting : RooftopFX::SceneLighting{};
+            _rooftopFireworksAudio.update(_rooftopFireworks,{float(listener.x) - scene.offsetX,float(listener.y)},_rooftopSoundEnabled && listener.y<2100 && _rooftopFireworksTimeline.ready(),gameSeGain());
+        } else _rooftopFireworksAudio.stop();
 		return true;
 	} catch (std::exception &e) {
 		MessageBoxA(
@@ -1632,6 +1827,9 @@ int InLobbyMenu::onRender()
 		rect2.setFillColor(SokuLib::Color{0x00, 0x00, 0x00, 0xA0});
 
 		auto oldTranslate = this->_translate;
+		const float elevatorZoom = this->_zoom;
+		if (this->_freeCamera || defaultWideView)
+			this->_zoom = 0.5f; // Fully entered elevator zoom (1 - 30 / 60).
 
 		this->_translate.x -= 320;
 		this->_translate.x *= this->_zoom;
@@ -1648,11 +1846,61 @@ int InLobbyMenu::onRender()
 			this->_translate.y = 0;
 		if (this->_translate.y < 480 - bg.size.y * this->_zoom)
 			this->_translate.y = 480 - bg.size.y * this->_zoom;
+		auto fireworksScene = bg.mansionV2 ? RooftopFX::MansionV2Lighting : RooftopFX::SceneLighting{};
+		const bool showRooftopFireworks = this->_fireworksActive && bg.rooftopFireworks &&
+			this->_rooftopFireworksTimeline.ready();
+		const auto timestamp = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+		std::tm localTime{};
+		const bool hasLocalTime = localtime_s(&localTime, &timestamp) == 0;
+		const bool localNight = bg.mansionV2 && hasLocalTime &&
+			(localTime.tm_hour < 6 || localTime.tm_hour >= 18);
+		const bool nightLighting = localNight || showRooftopFireworks;
+		fireworksScene.flashEnabled = showRooftopFireworks;
+		const bool rooftopInView = this->_translate.y < 480 && this->_translate.y + fireworksScene.roofFadeEnd * this->_zoom > 0;
+		const SokuLib::Color rooftopAmbient{108, 116, 159, 255};
+		const SokuLib::Color interiorAmbient{245, 247, 252, 255};
+		auto drawRooftopProp = [&](SokuLib::DrawUtils::Sprite &sprite, float worldY) {
+			const auto original = sprite.tint;
+			if (nightLighting && fireworksScene.applyNightAmbient) {
+				const SokuLib::Color roofDeckPropAmbient{232, 208, 190, 255};
+				const bool onRoofDeck = !showRooftopFireworks && worldY >= 1040.f && worldY <= fireworksScene.roofFadeStart;
+				const auto &ambient = onRoofDeck ? roofDeckPropAmbient :
+					(worldY <= fireworksScene.roofFadeStart ? rooftopAmbient : interiorAmbient);
+				sprite.tint.r = static_cast<unsigned char>(original.r * ambient.r / 255);
+				sprite.tint.g = static_cast<unsigned char>(original.g * ambient.g / 255);
+				sprite.tint.b = static_cast<unsigned char>(original.b * ambient.b / 255);
+			}
+			sprite.draw();
+			sprite.tint = original;
+		};
+		auto drawRooftopAvatar = [&](SokuLib::DrawUtils::Sprite &sprite, float worldX, float worldY) {
+			bool relit = false;
+			if (showRooftopFireworks && rooftopInView && worldY >= 950.f && worldY <= 1100.f) {
+				const auto textureSize = sprite.texture.getSize();
+				// Keep the game's texture-manager cache and captured D3D state in
+				// agreement when consecutive players use the same sprite sheet.
+				sprite.texture.activate();
+				relit = this->_rooftopFireworksRenderer.beginAvatar(
+					SokuLib::pd3dDev, this->_rooftopFireworks, worldX, worldY,
+					static_cast<float>(textureSize.x), static_cast<float>(textureSize.y),
+					static_cast<float>(sprite.rect.left), static_cast<float>(sprite.rect.top),
+					static_cast<float>(sprite.rect.width), static_cast<float>(sprite.rect.height),
+					sprite.getMirroring().x, sprite.getSize().y / (std::max)(this->_zoom, 0.05f), fireworksScene.offsetX);
+			}
+			sprite.draw();
+			if (relit)
+				this->_rooftopFireworksRenderer.endAvatar(SokuLib::pd3dDev);
+		};
+		bg.prepareCustomImages(lobbyBackgroundMode);
+		const bool simpleBackground = lobbyBackgroundMode == SimpleLobbyBackground;
 		for (auto &layer : bg.layers) {
 			if (layer.type == LobbyData::LAYERTYPE_IMAGE) {
+				const bool simpleSurface = simpleBackground && layer.fireworksSurface &&
+					bg.simpleBackground.texture.hasTexture();
+				auto *image = simpleSurface ? &bg.simpleBackground : bg.imageFor(layer.image);
 				SokuLib::Vector2i tsize = {
-					static_cast<int>(layer.image->getSize().x * this->_zoom - 640),
-					static_cast<int>(layer.image->getSize().y * this->_zoom - 480)
+					static_cast<int>(image->getSize().x * this->_zoom - 640),
+					static_cast<int>(image->getSize().y * this->_zoom - 480)
 				};
 				SokuLib::Vector2i bsize = {
 					static_cast<int>(bg.size.x * this->_zoom - 640),
@@ -1660,50 +1908,62 @@ int InLobbyMenu::onRender()
 				};
 				auto translate = this->_translate;
 
-				translate.x = translate.x * tsize.x / bsize.x;
-				translate.y = translate.y * tsize.y / bsize.y;
+				translate.x = bsize.x ? translate.x * tsize.x / bsize.x : 0;
+				translate.y = bsize.y ? translate.y * tsize.y / bsize.y : 0;
 
-				auto s = layer.image->getSize();
+				auto s = image->getSize();
 
-				layer.image->setSize((s * this->_zoom).to<unsigned>());
-				layer.image->setPosition(translate);
-				layer.image->draw();
-				layer.image->setSize(s);
+				image->setSize((s * this->_zoom).to<unsigned>());
+				image->setPosition(translate);
+				bool relitSurface = false;
+				if (nightLighting && layer.fireworksSurface) {
+					image->texture.activate();
+					const auto textureSize = image->texture.getSize();
+					auto materialScene = fireworksScene;
+					materialScene.simpleMaterial = simpleSurface;
+					relitSurface = this->_rooftopFireworksRenderer.beginMaterial(
+						SokuLib::pd3dDev, this->_rooftopFireworks,
+						static_cast<float>(s.x), static_cast<float>(s.y),
+						static_cast<float>(textureSize.x), static_cast<float>(textureSize.y), materialScene);
+				}
+				const auto originalTint = image->tint;
+				if (nightLighting && bg.daylight) {
+					if (layer.fireworksSky)
+						image->tint = SokuLib::Color{56, 68, 106, 255};
+					else if (layer.fireworksSurface && fireworksScene.applyNightAmbient)
+						image->tint = relitSurface ? rooftopAmbient : interiorAmbient;
+				}
+				image->draw();
+				image->tint = originalTint;
+				if (relitSurface)
+					this->_rooftopFireworksRenderer.endMaterial(SokuLib::pd3dDev);
+				if (showRooftopFireworks && rooftopInView && layer.fireworksSky)
+					this->_rooftopFireworksRenderer.drawSky(
+						SokuLib::pd3dDev, this->_rooftopFireworks,
+						static_cast<float>(this->_translate.x) + fireworksScene.offsetX * this->_zoom,
+						static_cast<float>(this->_translate.y), this->_zoom);
+
+				image->setSize(s);
 				continue;
 			}
 			if (layer.type == LobbyData::LAYERTYPE_CLOCK && bg.clock) {
-				auto t = std::chrono::system_clock::now();
-				std::time_t timestamp = std::chrono::system_clock::to_time_t(t);
-				auto timeInfo = std::localtime(&timestamp);
+				auto timeInfo = hasLocalTime ? &localTime : nullptr;
 
 				if (timeInfo) {
-					if (bg.clock->hour) {
-						auto s = bg.clock->hour->getSize();
-
-						bg.clock->hour->setSize((s * this->_zoom).to<unsigned>());
-						bg.clock->hour->setPosition((bg.clock->center * this->_zoom - bg.clock->hour->getSize() / 2 + this->_translate).to<int>());
-						bg.clock->hour->setRotation((((timeInfo->tm_sec / 60.f + timeInfo->tm_min) / 60.f) + timeInfo->tm_hour) * M_PI * 2 / 12);
-						bg.clock->hour->draw();
-						bg.clock->hour->setSize(s);
-					}
-					if (bg.clock->minute) {
-						auto s = bg.clock->minute->getSize();
-
-						bg.clock->minute->setSize((s * this->_zoom).to<unsigned>());
-						bg.clock->minute->setPosition((bg.clock->center * this->_zoom - bg.clock->minute->getSize() / 2 + this->_translate).to<int>());
-						bg.clock->minute->setRotation((timeInfo->tm_sec / 60.f + timeInfo->tm_min) * M_PI * 2 / 60);
-						bg.clock->minute->draw();
-						bg.clock->minute->setSize(s);
-					}
-					if (bg.clock->second) {
-						auto s = bg.clock->second->getSize();
-
-						bg.clock->second->setSize((s * this->_zoom).to<unsigned>());
-						bg.clock->second->setPosition((bg.clock->center * this->_zoom - bg.clock->second->getSize() / 2 + this->_translate).to<int>());
-						bg.clock->second->setRotation(timeInfo->tm_sec * M_PI * 2 / 60);
-						bg.clock->second->draw();
-						bg.clock->second->setSize(s);
-					}
+					auto drawHand = [&](SokuLib::DrawUtils::Sprite *original, double rotation) {
+						if (!original) return;
+						auto &hand = *bg.imageFor(original);
+						const auto size = hand.getSize();
+						hand.setSize((size * this->_zoom).to<unsigned>());
+						hand.setPosition((bg.clock->center * this->_zoom - hand.getSize() / 2 + this->_translate).to<int>());
+						hand.setRotation(rotation);
+						drawRooftopProp(hand, static_cast<float>(bg.clock->center.y));
+						hand.setSize(size);
+					};
+					const auto minute = timeInfo->tm_sec / 60.f + timeInfo->tm_min;
+					drawHand(bg.clock->hour, (minute / 60.f + timeInfo->tm_hour) * M_PI * 2 / 12);
+					drawHand(bg.clock->minute, minute * M_PI * 2 / 60);
+					drawHand(bg.clock->second, timeInfo->tm_sec * M_PI * 2 / 60);
 				} else
 					puts("Error");
 				continue;
@@ -1721,8 +1981,14 @@ int InLobbyMenu::onRender()
 				auto s = machine.skin.sprite.getSize();
 
 				machine.skin.sprite.setSize((s * this->_zoom).to<unsigned>());
-				if (isRectVisible(pos.x, pos.y, machine.skin.sprite.getSize().x, machine.skin.sprite.getSize().y, 16))
-					machine.skin.sprite.draw();
+				if (isRectVisible(pos.x, pos.y, machine.skin.sprite.getSize().x, machine.skin.sprite.getSize().y, 16)) {
+					const bool plain = simpleBackground && bg.simpleBackground.texture.hasTexture() &&
+						machine.skin.plainTexture.hasTexture() &&
+						machine.skin.plainTexture.getSize() == machine.skin.sprite.texture.getSize();
+					if (plain) machine.skin.sprite.texture.swap(machine.skin.plainTexture);
+					drawRooftopProp(machine.skin.sprite, static_cast<float>(machine.pos.y));
+					if (plain) machine.skin.sprite.texture.swap(machine.skin.plainTexture);
+				}
 				machine.skin.sprite.setSize(s);
 
 				pos += machine.skin.animationOffsets * this->_zoom;
@@ -1736,7 +2002,7 @@ int InLobbyMenu::onRender()
 
 				machine.currentAnim->sprite.setSize((s2 * this->_zoom).to<unsigned>());
 				if (isRectVisible(pos.x, pos.y, machine.currentAnim->sprite.getSize().x, machine.currentAnim->sprite.getSize().y, 16))
-					machine.currentAnim->sprite.draw();
+					drawRooftopProp(machine.currentAnim->sprite, static_cast<float>(machine.pos.y));
 				machine.currentAnim->sprite.setSize(s2);
 
 				machine.mutex.unlock();
@@ -1765,7 +2031,7 @@ int InLobbyMenu::onRender()
 					static_cast<unsigned>(elevator.skin.cage.height * this->_zoom)
 				});
 				elevator.skin.sprite.rect.left += elevator.skinAnimation * elevator.skin.sprite.rect.width;
-				elevator.skin.sprite.draw();
+				drawRooftopProp(elevator.skin.sprite, static_cast<float>(elevator.pos.y));
 
 				if (elevator.links.noIndicator)
 					continue;
@@ -1900,7 +2166,7 @@ int InLobbyMenu::onRender()
 						rect.draw();
 					}
 				#endif
-					avatar.sprite.draw();
+					drawRooftopAvatar(avatar.sprite,float(player.pos.x),float(player.pos.y));
 					avatar.sprite.rect.width = avatar.sprite.texture.getSize().x / avatar.nbAnimations;
 					avatar.sprite.rect.height = avatar.sprite.texture.getSize().y / 2;
 					avatar.sprite.setSize({
@@ -1953,7 +2219,7 @@ int InLobbyMenu::onRender()
 						static_cast<unsigned>(elevator.skin.sprite.rect.width * this->_zoom),
 						static_cast<unsigned>(elevator.skin.sprite.rect.height * this->_zoom)
 					});
-					elevator.skin.sprite.draw();
+					drawRooftopProp(elevator.skin.sprite, static_cast<float>(elevator.pos.y));
 
 					pos.x += elevator.skin.doorLeft.width * this->_zoom;
 					elevator.skin.sprite.rect = elevator.skin.doorRight;
@@ -1964,7 +2230,7 @@ int InLobbyMenu::onRender()
 						static_cast<unsigned>(std::ceil(elevator.skin.sprite.rect.width * this->_zoom)),
 						static_cast<unsigned>(elevator.skin.sprite.rect.height * this->_zoom)
 					});
-					elevator.skin.sprite.draw();
+					drawRooftopProp(elevator.skin.sprite, static_cast<float>(elevator.pos.y));
 				} else if (elevator.skin.anim == LobbyData::DOOR_OPEN_ROTATE) {
 					float angle = M_PI_2 * elevator.animation / 30;
 
@@ -1975,7 +2241,7 @@ int InLobbyMenu::onRender()
 						static_cast<unsigned>(elevator.skin.sprite.rect.width * cos(angle) * this->_zoom),
 						static_cast<unsigned>(elevator.skin.sprite.rect.height * this->_zoom)
 					});
-					elevator.skin.sprite.draw();
+					drawRooftopProp(elevator.skin.sprite, static_cast<float>(elevator.pos.y));
 
 					pos.x += (elevator.skin.doorLeft.width + elevator.skin.doorRight.width - elevator.skin.doorLeft.width * cos(angle)) * this->_zoom;
 					elevator.skin.sprite.rect = elevator.skin.doorRight;
@@ -1984,7 +2250,7 @@ int InLobbyMenu::onRender()
 						static_cast<unsigned>(std::ceil(elevator.skin.sprite.rect.width * cos(angle) * this->_zoom)),
 						static_cast<unsigned>(elevator.skin.sprite.rect.height * this->_zoom)
 					});
-					elevator.skin.sprite.draw();
+					drawRooftopProp(elevator.skin.sprite, static_cast<float>(elevator.pos.y));
 				}
 			}
 
@@ -2023,7 +2289,7 @@ int InLobbyMenu::onRender()
 						rect.draw();
 					}
 				#endif
-					avatar.sprite.draw();
+					drawRooftopAvatar(avatar.sprite,float(player.pos.x),float(player.pos.y));
 					if (validClientBattleStatus(player.battleStatus) && player.battleStatus != Lobbies::BATTLE_STATUS_IDLE) {
 						auto &status = this->_battleStatus[player.battleStatus - 1];
 
@@ -2087,7 +2353,14 @@ int InLobbyMenu::onRender()
 			}
 			// Reserve the same left-side space for stacked arrows and the equal sign.
 			const int leftPadding = hasNameMarker ? 14 : 0;
-			const int rightPadding = 0;
+			NetworkStatus network{};
+			bool hasNetwork=false;
+			{
+				std::lock_guard<std::mutex> lock(_networkMutex);
+				const auto metric=_networkStatuses.find(player.id);
+				if(metric!=_networkStatuses.end()) {network=metric->second;hasNetwork=true;}
+			}
+			const int rightPadding = hasNetwork ? 20 : 0;
 			auto minPos = this->_translate.x + player.pos.x * this->_zoom - name.getSize().x / 2.f - leftPadding;
 			auto maxPos = this->_translate.x + player.pos.x * this->_zoom + name.getSize().x / 2.f + rightPadding;
 			auto posY = this->_translate.y + (player.pos.y - 120) * this->_zoom;
@@ -2137,6 +2410,28 @@ int InLobbyMenu::onRender()
 				name.tint = markerColor;
 			name.draw();
 			name.tint = originalTint;
+			if (hasNetwork) {
+				const auto color = network.grade == 1 ? SokuLib::Color{38, 126, 78, 255} :
+					network.grade == 2 ? SokuLib::Color{155, 103, 15, 255} : SokuLib::Color{180, 53, 56, 255};
+				const float x = static_cast<int>(maxPos) - rightPadding + 3 - 0.5f;
+				const float bottom = static_cast<int>(posY) + (static_cast<int>(name.getSize().y) + 9) / 2 - 0.5f;
+				const unsigned active = 4 - network.grade;
+				SokuLib::textureMgr.setTexture(0, 0);
+				const auto quad = [](float left, float top, float right, float bottom, SokuLib::Color fill) {
+					const SokuLib::DrawUtils::Vertex vertices[] = {
+						{left, top, 0, 1, fill, 0, 0}, {right, top, 0, 1, fill, 0, 0},
+						{right, bottom, 0, 1, fill, 0, 0}, {left, bottom, 0, 1, fill, 0, 0}
+					};
+					SokuLib::pd3dDev->DrawPrimitiveUP(D3DPT_TRIANGLEFAN, 2, vertices, sizeof(*vertices));
+				};
+				quad(x-2, bottom-11, x+15, bottom+2, {99, 90, 94, 180});
+				quad(x-1, bottom-10, x+14, bottom+1, {246, 239, 225, 168});
+				for (unsigned i = 0; i < 3; ++i) {
+					const float left = x + i * 5;
+					quad(left, bottom-(5+i*2), left+3, bottom,
+						i < active ? color : SokuLib::Color{185, 181, 175, 255});
+				}
+			}
 			if (hasNameMarker) {
 				const int arrowCount = std::abs(nameMarker);
 				const int iconHeight = arrowCount ? 7 + (arrowCount - 1) * 3 : 6;
@@ -2186,10 +2481,12 @@ int InLobbyMenu::onRender()
 		}
 		this->_renderRelativeRatings();
 		this->_translate = oldTranslate;
+		this->_zoom = elevatorZoom;
 		if (this->_currentMachine)
 			this->_renderMachineOverlay();
 		if (!this->_hostlist)
 			this->renderChat();
+		this->_renderShortcuts();
 	} catch (std::exception &e) {
 		MessageBoxA(
 			SokuLib::window,
@@ -2207,14 +2504,38 @@ int InLobbyMenu::onRender()
 	return 0;
 }
 
+void InLobbyMenu::_updateNetworkSignal()
+{
+    const auto now=std::chrono::steady_clock::now();
+    if (!_networkRequested) {
+        _networkRequested=true;
+        Lobbies::PacketMessage cap{0,0,LobbyNetwork::Capability};
+        _connection->send(&cap,sizeof(cap));
+
+    }
+    if (now<_nextNetworkReport) return;
+    _nextNetworkReport=now+std::chrono::seconds(5);
+    {
+        std::lock_guard<std::mutex> lock(_networkMutex);
+        for(auto it=_networkStatuses.begin();it!=_networkStatuses.end();) {
+            if(now-it->second.seen>std::chrono::seconds(15)) it=_networkStatuses.erase(it);
+            else ++it;
+        }
+    }
+
+}
+
 void InLobbyMenu::_updateRelativeRatingTarget()
 {
 	// Track the physical key state even while a text box/modal blocks controls. Otherwise
 	// a key held through the modal closing looks like a fresh press on the next frame.
 	const bool f8Down = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
 	const bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-	const bool f8Pressed = f8Down && !this->_relativeRatingF8WasDown;
-	const bool f10Pressed = f10Down && !this->_relativeRatingF10WasDown;
+	const bool f8Pressed = (f8Down && !this->_relativeRatingF8WasDown && !this->_shortcuts.visible)
+		|| this->_shortcutRatingNext;
+	const bool f10Pressed = (f10Down && !this->_relativeRatingF10WasDown && !this->_shortcuts.visible)
+		|| this->_shortcutRatingToggle;
+	this->_shortcutRatingNext = this->_shortcutRatingToggle = false;
 	this->_relativeRatingF8WasDown = f8Down;
 	this->_relativeRatingF10WasDown = f10Down;
 	const bool controlsAllowed = !this->_editingText && !this->_emotePickerOpen && !this->_quickMessageMenuOpen &&
@@ -2264,7 +2585,7 @@ void InLobbyMenu::_updateRelativeRatingTarget()
 		(me->pos.x != this->_relativeRatingLastPosition.x || me->pos.y != this->_relativeRatingLastPosition.y);
 	this->_relativeRatingLastPosition = me->pos;
 	this->_relativeRatingPositionInitialized = true;
-	if (moved) {
+	if (moved && this->_relativeRatingF8Override) {
 		this->_relativeRatingF8Override = false;
 		this->_relativeRatingCandidate = UINT32_MAX;
 	}
@@ -2309,6 +2630,7 @@ void InLobbyMenu::_updateRelativeRatingTarget()
 		}
 		return;
 	}
+	bool targetNearby = false;
 	std::uint64_t bestDistance = 450u * 450u + 1;
 	uint32_t closest = UINT32_MAX;
 	for (const auto &player : this->_playersCopy) {
@@ -2317,11 +2639,16 @@ void InLobbyMenu::_updateRelativeRatingTarget()
 		const auto dx = static_cast<std::int64_t>(player.pos.x) - me->pos.x;
 		const auto dy = static_cast<std::int64_t>(player.pos.y) - me->pos.y;
 		const auto distance = static_cast<std::uint64_t>(dx * dx + dy * dy);
+		if (player.id == this->_relativeRatingTarget && distance <= 450u * 450u)
+			targetNearby = true;
 		if (distance <= 450u * 450u && distance < bestDistance) {
 			bestDistance = distance;
 			closest = player.id;
 		}
 	}
+	// Debounce acquiring a new target, never dropping one that left range.
+	if (!targetNearby)
+		this->_relativeRatingTarget = UINT32_MAX;
 	if (restoredFromHotkeyOff && closest != UINT32_MAX) {
 		this->_relativeRatingTarget = closest;
 		this->_relativeRatingCandidate = UINT32_MAX;
@@ -2350,11 +2677,12 @@ void InLobbyMenu::_renderRelativeRatings()
 	if (!me)
 		return;
 	auto portraitFor = [&](const std::string &code) -> SokuLib::DrawUtils::Sprite * {
-		// Use the same character emote icons as the spectator list.
+		// Bare character aliases map to assets/emotes/normal, just as in the spectator list.
 		const auto found = lobbyData->emotesByName.find(code);
 		return found == lobbyData->emotesByName.end() ? nullptr : &found->second->sprite;
 	};
-	auto makeLines = [&](const Player &player, bool own) {
+	const bool wideView = defaultWideView || this->_freeCamera;
+	auto makeLines = [&](const Player &player, bool compact) {
 		std::vector<std::wstring> lines;
 		RelativeRatings::Rating rating;
 		const auto playerName = convertEncoding<char, wchar_t, UTF8Decode, UTF16Encode>(ClientNames::displayName(player.name));
@@ -2365,7 +2693,7 @@ void InLobbyMenu::_renderRelativeRatings()
 		}
 		wchar_t score[96];
 		// Keep the API's raw RD in the cache; the displayed interval is +/-2 RD.
-		std::swprintf(score, 96, L"%.0f  \u00B1%.0f", rating.value, rating.deviation * 2.0);
+		std::swprintf(score, 96, L"%.0f \u00B1%.0f", rating.value, rating.deviation * 2.0);
 		lines.push_back(score);
 		for (const auto &character : rating.characters) {
 			wchar_t line[80];
@@ -2373,13 +2701,15 @@ void InLobbyMenu::_renderRelativeRatings()
 				std::swprintf(line, 80, L"%.0f", character.rating);
 			else
 				std::swprintf(line, 80, L"%ls  %.0f", ratingCharacterName(character.code).c_str(), character.rating);
-			lines.emplace_back(line);
+			lines.push_back(line);
+			if (compact) break;
 		}
 		return lines;
 	};
 	auto drawCard = [&](uint32_t id, const Player &player, bool own, int anchorX, int anchorY,
 		bool measureOnly = false, std::optional<SokuLib::Vector2i> position = std::nullopt) {
-		auto lines = makeLines(player, own);
+		const bool compact = wideView && !own;
+		auto lines = makeLines(player, compact);
 		std::string fingerprint;
 		for (const auto &line : lines) {
 			fingerprint += convertEncoding<wchar_t, char, UTF16Decode, UTF8Encode>(line);
@@ -2387,6 +2717,14 @@ void InLobbyMenu::_renderRelativeRatings()
 		}
 		RelativeRatings::Rating styledRating;
 		const bool rated = lobbyData->relativeRatings().lookup(player.name, styledRating);
+		std::vector<std::wstring> counts(lines.size());
+		if (rated && counts.size() > 1) {
+			counts[1] = L"(" + std::to_wstring(styledRating.games) + L")";
+			for (size_t i = 2; i < counts.size() && i - 2 < styledRating.characters.size(); ++i)
+				counts[i] = L"(" + std::to_wstring(styledRating.characters[i - 2].games) + L")";
+		}
+		for (const auto &count : counts)
+			fingerprint += "|" + convertEncoding<wchar_t, char, UTF16Decode, UTF8Encode>(count);
 		for (const auto &character : styledRating.characters)
 			fingerprint += "\t" + character.code;
 		auto scoreColor = [](double value) {
@@ -2402,6 +2740,9 @@ void InLobbyMenu::_renderRelativeRatings()
 		if (card.content != fingerprint) {
 			card.content = std::move(fingerprint);
 			card.lines.clear();
+			card.lines.resize(lines.size());
+			card.gameCounts.clear();
+			card.gameCounts.resize(lines.size());
 			for (unsigned lineIndex = 0; lineIndex < lines.size(); ++lineIndex) {
 				const auto &line = lines[lineIndex];
 				SokuLib::DrawUtils::Sprite text;
@@ -2426,24 +2767,37 @@ void InLobbyMenu::_renderRelativeRatings()
 				text.texture.setHandle(textureId, {300, 22});
 				text.setSize(textSize.to<unsigned>());
 				text.rect = {0, 0, textSize.x, textSize.y};
-				card.lines.push_back(std::move(text));
+				card.lines[lineIndex] = std::move(text);
+				if (!counts[lineIndex].empty()) {
+					auto &countFont = lobbyData->getFont(11);
+					int countTexture = 0;
+					SokuLib::Vector2i countSize;
+					if (createTextTexture(countTexture, counts[lineIndex].c_str(), countFont, {80, 22}, &countSize, true)) {
+						auto &count = card.gameCounts[lineIndex];
+						count.texture.setHandle(countTexture, {80, 22});
+						count.setSize(countSize.to<unsigned>());
+						count.rect = {0, 0, countSize.x, countSize.y};
+					}
+				}
 			}
 		}
 		const int characterCount = rated ? (std::max)(0, static_cast<int>(card.lines.size()) - 2) : 0;
 		const int characterRows = (characterCount + 1) / 2;
-		const int height = characterRows ? 58 + characterRows * 22 : 52;
-		int width = 120;
+		const int height = compact ? (characterCount ? 54 : 36) : characterRows ? 52 + characterRows * 20 : 48;
+		int width = compact ? 76 : 100;
 		int columnWidths[2] = {0, 0};
 		for (unsigned i = 0; i < card.lines.size(); ++i) {
+			const int lineWidth = static_cast<int>(card.lines[i].getSize().x) +
+				(card.gameCounts[i].texture.hasTexture() ? static_cast<int>(card.gameCounts[i].getSize().x) - 4 : 0);
 			if (rated && i >= 2 && i - 2 < styledRating.characters.size()) {
 				const int column = (i - 2) % 2;
-				const int iconSpace = portraitFor(styledRating.characters[i - 2].code) ? 24 : 0;
-				columnWidths[column] = (std::max)(columnWidths[column], static_cast<int>(card.lines[i].getSize().x) + iconSpace);
+				const int iconSpace = portraitFor(styledRating.characters[i - 2].code) ? 20 : 0;
+				columnWidths[column] = (std::max)(columnWidths[column], lineWidth + iconSpace);
 			} else
-				width = (std::max)(width, static_cast<int>(card.lines[i].getSize().x) + 18);
+				width = (std::max)(width, lineWidth + 12);
 		}
 		if (characterCount)
-			width = (std::max)(width, columnWidths[0] + columnWidths[1] + (characterCount > 1 ? 32 : 20));
+			width = (std::max)(width, columnWidths[0] + columnWidths[1] + (characterCount > 1 ? 16 : 12));
 		width = (std::min)(width, 320);
 		if (measureOnly) return SokuLib::Vector2i{width, height};
 		int x = own ? 8 : anchorX - width / 2 + relativeRatingOffsetX;
@@ -2474,12 +2828,12 @@ void InLobbyMenu::_renderRelativeRatings()
 		panel.setFillColor(SokuLib::Color{17, 27, 42, 224});
 		panel.setBorderColor(SokuLib::Color{105, 142, 165, 125});
 		panel.draw();
-		rectangle(x + 1, y + 1, width - 2, 23, {32, 49, 68, 205}, {0, 0, 0, 0});
+		rectangle(x + 1, y + 1, width - 2, compact ? 16 : 21, {32, 49, 68, 205}, {0, 0, 0, 0});
 		if (characterRows)
-			rectangle(x + 10, y + 51, width - 20, 1, {110, 145, 167, 75}, {0, 0, 0, 0});
+			rectangle(x + 8, y + (compact ? 34 : 46), width - 16, 1, {110, 145, 167, 75}, {0, 0, 0, 0});
 		SokuLib::DrawUtils::RectangleShape stripe;
 		stripe.setPosition({x, y});
-		stripe.setSize({2, 24});
+		stripe.setSize({2, compact ? 17u : 22u});
 		stripe.setFillColor(accent);
 		stripe.setBorderColor(accent);
 		stripe.draw();
@@ -2487,8 +2841,9 @@ void InLobbyMenu::_renderRelativeRatings()
 			card.lines[i].tint = i == 0 ? SokuLib::Color{159, 219, 255, 255} :
 				!rated ? SokuLib::Color{180, 196, 212, 255} : i == 1 ? accent :
 				i - 2 < styledRating.characters.size() ? scoreColor(styledRating.characters[i - 2].rating) : accent;
-			const int rowY = i == 0 ? 5 : i == 1 ? 28 : 57 + static_cast<int>((i - 2) / 2) * 22;
-			const int columnX = rated && i >= 2 && (i - 2) % 2 ? columnWidths[0] + 12 : 0;
+			const int rowY = compact ? (i == 0 ? 2 : i == 1 ? 17 : 36) :
+				i == 0 ? 4 : i == 1 ? 25 : 51 + static_cast<int>((i - 2) / 2) * 20;
+			const int columnX = rated && i >= 2 && (i - 2) % 2 ? columnWidths[0] + 4 : 0;
 			auto portrait = i >= 2 && rated && i - 2 < styledRating.characters.size()
 				? portraitFor(styledRating.characters[i - 2].code) : nullptr;
 			if (portrait) {
@@ -2500,15 +2855,22 @@ void InLobbyMenu::_renderRelativeRatings()
 				portrait->rect = {0, 0, static_cast<int>(textureSize.x), static_cast<int>(textureSize.y)};
 				portrait->tint = SokuLib::Color::White;
 				portrait->setSize({16, 16});
-				portrait->setPosition({x + 10 + columnX, y + rowY - 1});
+				portrait->setPosition({x + 8 + columnX, y + rowY - 1});
 				portrait->draw();
 				portrait->rect = oldRect;
 				portrait->tint = oldTint;
 				portrait->setSize(oldSize);
 				portrait->setPosition(oldPosition);
 			}
-			card.lines[i].setPosition({x + columnX + (portrait ? 30 : 6), y + rowY});
+			card.lines[i].setPosition({x + columnX + (portrait ? 26 : 6), y + rowY});
 			card.lines[i].draw();
+			if (card.gameCounts[i].texture.hasTexture()) {
+				auto &count = card.gameCounts[i];
+				count.tint = SokuLib::Color{180, 196, 212, 255};
+				count.setPosition({x + columnX + (portrait ? 26 : 6) + static_cast<int>(card.lines[i].getSize().x) - 4,
+					y + rowY + (i == 1 ? 3 : 1)});
+				count.draw();
+			}
 		}
 		return SokuLib::Vector2i{width, height};
 	};
@@ -2516,12 +2878,14 @@ void InLobbyMenu::_renderRelativeRatings()
 		if (player.id == me->id && relativeRatingShowOwn)
 			drawCard(player.id, player, true, 0, 0);
 	}
-	if (relativeRatingMode == 2) return;
+	if (this->_freeCamera || relativeRatingMode == 2) return;
 	const auto primary = this->_playersById.find(this->_relativeRatingTarget);
 	if (primary == this->_playersById.end() || !primary->second || primary->second->id == me->id) return;
 	const auto &player = *primary->second;
 	const int anchorX = static_cast<int>(this->_translate.x + player.pos.x * this->_zoom);
-	const int anchorY = static_cast<int>(this->_translate.y + player.pos.y * this->_zoom);
+	constexpr int wideRatingOffsetY = 32;
+	const int anchorY = static_cast<int>(this->_translate.y + player.pos.y * this->_zoom) +
+		(wideView ? wideRatingOffsetY : 0);
 	const auto secondId = NearbyRatingCards::secondTarget(this->_playersCopy, me->id, me->pos.x, me->pos.y,
 		player.id, relativeRatingMode != 0 || this->_relativeRatingF8Override);
 	const auto secondary = this->_playersById.find(secondId);
@@ -2569,7 +2933,7 @@ void InLobbyMenu::_addMessageToList(unsigned int channel, unsigned player, const
 	const bool suppressPopup = isBattleOrCharacterSelect(SokuLib::sceneId) ||
 		isBattleOrCharacterSelect(SokuLib::newSceneId);
 
-	// Red messages override the F3 preference outside a match, but must not
+	// Red messages override the chat popup preference outside a match, but must not
 	// interrupt battle or character-selection input by opening the chat there.
 	if (channel == 0xFF0000) {
 		if (!suppressPopup) {
@@ -2647,8 +3011,13 @@ void InLobbyMenu::_samplePerformance() noexcept
 		ClientPerformance::gauge(G::NameTextures, _extraPlayerData.size());
 		ClientPerformance::gauge(G::TextBubbles, _playerTextBubbles.size());
 		ClientPerformance::gauge(G::RatingCards, _relativeRatingCards.size());
+		ClientPerformance::gauge(G::RetiredHostlists, _retiredHostlists.size());
 		size_t textures = 0;
-		for (const auto &card : _relativeRatingCards) textures += card.second.lines.size();
+		for (const auto &card : _relativeRatingCards) {
+			textures += card.second.lines.size();
+			for (const auto &count : card.second.gameCounts)
+				if (count.texture.hasTexture()) ++textures;
+		}
 		ClientPerformance::gauge(G::RatingTextures, textures);
 		{
 			std::lock_guard<std::mutex> lock(_chatMessagesMutex);
@@ -2836,6 +3205,11 @@ void InLobbyMenu::_renderEmoteBubbles(const std::unordered_map<uint32_t, const P
 		emote.sprite.setPosition({x + 7, y + 7});
 		emote.sprite.tint = SokuLib::Color{0xFF, 0xFF, 0xFF, alpha};
 		emote.sprite.draw();
+		// The sprite is shared with other UIs (the spectator hostlist draws the
+		// same object as a character portrait), so leave it visible again.
+		emote.sprite.tint = SokuLib::Color::White;
+		emote.sprite.rect.width = emote.sprite.texture.getSize().x;
+		emote.sprite.rect.height = emote.sprite.texture.getSize().y;
 	}
 }
 
@@ -2994,12 +3368,15 @@ void InLobbyMenu::_renderTextBubbles(const std::unordered_map<uint32_t, const Pl
 			borderColor = SokuLib::Color{
 				static_cast<unsigned char>((opponentChatColor >> 16) & 0xFF),
 				static_cast<unsigned char>((opponentChatColor >> 8) & 0xFF),
-				static_cast<unsigned char>(opponentChatColor & 0xFF), alpha};
+				static_cast<unsigned char>(opponentChatColor & 0xFF),
+				alpha
+			};
 			fillColor = SokuLib::Color{
 				static_cast<unsigned char>((borderColor.r + 0xFF * 3) / 4),
 				static_cast<unsigned char>((borderColor.g + 0xFF * 3) / 4),
 				static_cast<unsigned char>((borderColor.b + 0xFF * 3) / 4),
-				static_cast<unsigned char>(alpha * 0.94f)};
+				static_cast<unsigned char>(alpha * 0.94f)
+			};
 		}
 		frame.setPosition({x, y});
 		frame.setSize({static_cast<unsigned>(bubbleWidth), static_cast<unsigned>(bubbleHeight)});
@@ -3116,6 +3493,15 @@ void InLobbyMenu::_updateRecentOpponent()
 	auto machineId = this->_currentMachine ? this->_currentMachine->id : me->machineId;
 	std::unique_lock<std::mutex> lock(this->_recentOpponentMutex);
 
+	if (this->_chatOpponent) {
+		if (this->_chatOpponent->active && me->battleStatus != Lobbies::BATTLE_STATUS_PLAYING) {
+			this->_chatOpponent->active = false;
+			this->_chatOpponent->expiresAt = now + std::chrono::minutes(5);
+		}
+		if (!this->_chatOpponent->active && now >= this->_chatOpponent->expiresAt)
+			this->_chatOpponent.reset();
+	}
+
 	if (this->_recentOpponent) {
 		if (!this->_recentOpponent->matchActive) {
 			if (me->battleStatus == Lobbies::BATTLE_STATUS_PLAYING) {
@@ -3175,10 +3561,8 @@ void InLobbyMenu::_updateRecentOpponent()
 
 void InLobbyMenu::_logChatToFile(unsigned player, const std::string &msg)
 {
-	if (player == 0)
-		return; // Skip system/notification lines; keep only user chat
 	try {
-		queueChatLog(std::filesystem::path(profileFolderPath), msg);
+		queueChatLog(std::filesystem::path(profileFolderPath) / "chatlog", msg);
 	} catch (...) {
 	}
 }
@@ -3229,6 +3613,31 @@ void InLobbyMenu::onKeyReleased()
 	textLock.unlock();
 }
 
+// Some game-side hooks can violate the x86 Win32 calling convention.
+#if defined(_MSC_VER) && defined(_M_IX86)
+static __declspec(naked) SHORT WINAPI guardedChatKeyState(int)
+{
+	__asm {
+		push ebx
+		push esi
+		push edi
+		push ebp
+		push dword ptr [esp + 20]
+		call GetAsyncKeyState
+		pop ebp
+		pop edi
+		pop esi
+		pop ebx
+		ret 4
+	}
+}
+#else
+static SHORT guardedChatKeyState(int key)
+{
+	return GetAsyncKeyState(key);
+}
+#endif
+
 void InLobbyMenu::_inputBoxUpdate(bool blockChatInput)
 {
 	std::unique_lock<std::mutex> textLock(this->_textMutex, std::defer_lock);
@@ -3240,6 +3649,10 @@ void InLobbyMenu::_inputBoxUpdate(bool blockChatInput)
 	std::lock_guard<std::mutex> lock_(this->keyTimersMutex);
 	this->_processHotkeyEvents();
 	bool openBattleChat = false;
+	if (this->_shortcuts.visible && !this->_emotePickerOpen && !this->_quickMessageMenuOpen) {
+		memset(this->keysPressed, 0, sizeof(this->keysPressed));
+		return;
+	}
 	if (blockChatInput && !this->_battleChatActive && this->_editingText) {
 		this->_editingText = false;
 		this->_clearSelection();
@@ -3255,7 +3668,7 @@ void InLobbyMenu::_inputBoxUpdate(bool blockChatInput)
 	this->_battleChatActive = blockChatInput;
 	{
 		auto now = std::chrono::steady_clock::now();
-		bool down = (GetAsyncKeyState(chatKey) & 0x8000) != 0;
+		bool down = (guardedChatKeyState(chatKey) & 0x8000) != 0;
 		if (this->_battleChatAwaitRelease) {
 			// Do not turn the opening hold (including key repeat) into chat input.
 			this->_battleChatAwaitRelease = down;
@@ -3287,20 +3700,6 @@ void InLobbyMenu::_inputBoxUpdate(bool blockChatInput)
 	}
 	if (this->_quickMessageMenuOpen) {
 		this->_updateQuickMessageMenu();
-		goto ret_reset_keysPressed;
-	}
-	if (this->keysPressed[VK_F3]) {
-		chatPopupMode = static_cast<ChatPopupMode>((chatPopupMode + 1) % 3);
-		this->_chatPopupModeTimer = 180;
-		if (chatPopupMode == CHAT_POPUP_NEVER) {
-			this->_editingText = false;
-			this->_clearSelection();
-			this->_chatOffset = 0;
-			this->_chatScrolledAwayFromBottom.store(false, std::memory_order_relaxed);
-			this->_chatTimer = 0;
-			this->_chatSeat.tint.a = 0;
-		}
-		playSound(0x27);
 		goto ret_reset_keysPressed;
 	}
 	bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -3513,54 +3912,259 @@ void InLobbyMenu::_inputBoxUpdate(bool blockChatInput)
 	memset(this->keysPressed, 0, sizeof(this->keysPressed));
 }
 
+bool InLobbyMenu::_canOpenShortcuts() const
+{
+	return this->_connection->isInit() && !this->_hostlist && this->_parent->choice == 0 &&
+		(!messageBox || !messageBox->active) && !this->_lobbyExitRequested;
+}
+
+void InLobbyMenu::_syncShortcutPage()
+{
+	using LobbyShortcuts::Page;
+	this->_emotePickerOpen = this->_shortcuts.visible && this->_shortcuts.currentPage() == Page::Emotes;
+	this->_quickMessageMenuOpen = this->_shortcuts.visible && this->_shortcuts.currentPage() == Page::QuickMessages;
+	this->_emotePickerNavigationHeld = false;
+	if (this->_emotePickerOpen)
+		this->_normalizeEmotePickerSelection();
+	if (this->_shortcuts.visible && this->_shortcuts.currentPage() == Page::Options && this->_shortcutOptions)
+		this->_shortcutOptions->refreshFromConfig();
+	if (!this->_shortcuts.visible || this->_shortcuts.currentPage() != Page::Options)
+		this->_shortcutOptionsBack = false;
+}
+
+void InLobbyMenu::captureShortcutInput(const SokuLib::KeyInput &input)
+{
+	std::lock_guard<std::mutex> lock(this->keyTimersMutex);
+	this->_shortcutInput = input;
+}
+
+void InLobbyMenu::_updateShortcuts(bool acceptInput)
+{
+	using LobbyShortcuts::Page;
+	if (GetForegroundWindow() != SokuLib::window)
+		return;
+
+	const auto page = this->_shortcuts.currentPage();
+	bool up, down, left, right, accept;
+	SokuLib::KeyInput panelInput{};
+	{
+		std::lock_guard<std::mutex> lock(this->keyTimersMutex);
+		const auto input = this->_shortcutInput;
+		const auto edge = [this](unsigned key, bool mapped) {
+			const bool pressed = this->keysPressed[key];
+			const bool down = (GetAsyncKeyState(key) & 0x8000) != 0 || mapped;
+			const bool wasDown = this->_shortcutHeld[key];
+			this->_shortcutHeld[key] = down;
+			// Merge Windows and game keymap input before taking the edge.
+			return !wasDown && (down || pressed);
+		};
+		up = edge(VK_UP, input.verticalAxis < 0);
+		down = edge(VK_DOWN, input.verticalAxis > 0);
+		left = edge(VK_LEFT, input.horizontalAxis < 0);
+		right = edge(VK_RIGHT, input.horizontalAxis > 0);
+		accept = edge(VK_RETURN, input.a != 0);
+		const bool previous = edge(VK_PRIOR, input.changeCard != 0);
+		const bool next = edge(VK_NEXT, input.spellcard != 0);
+		const bool back = input.b != 0 && !this->_shortcutBackHeld;
+		this->_shortcutBackHeld = input.b != 0;
+		if (!this->_shortcuts.visible || !acceptInput)
+			return;
+		if (page == Page::Emotes || page == Page::QuickMessages) {
+			this->keysPressed[VK_UP] = up;
+			this->keysPressed[VK_DOWN] = down;
+			this->keysPressed[VK_LEFT] = left;
+			this->keysPressed[VK_RIGHT] = right;
+			this->keysPressed[VK_RETURN] = accept;
+			this->keysPressed[VK_PRIOR] = previous;
+			this->keysPressed[VK_NEXT] = next;
+			return;
+		}
+		panelInput.b = back ? 1 : 0;
+		memset(this->keysPressed, 0, sizeof(this->keysPressed));
+	}
+	if (page == Page::Options) {
+		std::array<std::wstring, 9> messagesBefore;
+		const bool editingMessage = inputBoxShown;
+		if (editingMessage)
+			std::copy_n(quickMessages, messagesBefore.size(), messagesBefore.begin());
+		const auto input = SokuLib::inputMgrs.input;
+		if (up != down)
+			panelInput.verticalAxis = up ? -1 : 1;
+		if (left != right)
+			panelInput.horizontalAxis = left ? -1 : 1;
+		SokuLib::inputMgrs.input = panelInput;
+		// Keyboard Escape is routed once by the lobby; an open text dialog
+		// handles its own Escape/Enter release and must not also go up a page.
+		const bool back = std::exchange(this->_shortcutOptionsBack, false);
+		const bool keepOpen = this->_shortcutOptions->processInLobby(back, accept);
+		SokuLib::inputMgrs.input = input;
+		if (editingMessage && !std::equal(messagesBefore.begin(), messagesBefore.end(), quickMessages)) {
+			for (auto &sprite : this->_quickMessageSprites)
+				sprite.texture.destroy();
+			this->_quickMessageSpritesReady = false;
+		}
+		if (!keepOpen) {
+			this->_shortcuts.back();
+			this->_syncShortcutPage();
+		}
+		return;
+	}
+
+	auto &selection = page == Page::Home ? this->_shortcutSelection : this->_shortcutActionSelection;
+	constexpr unsigned pageCount = static_cast<unsigned>(Page::Count) - 1;
+	const unsigned rows = page == Page::Home ? pageCount : page == Page::ChatPopup ? 3u : 2u;
+	if (up != down) {
+		selection = (selection + (up ? rows - 1 : 1)) % rows;
+		playSound(0x27);
+	}
+	if (!accept)
+		return;
+	if (page == Page::Home) {
+		const auto child = static_cast<Page>(selection + 1);
+		this->_shortcutActionSelection = child == Page::ChatPopup ? static_cast<unsigned>(chatPopupMode) : 0u;
+		if (child == Page::Options && !this->_shortcutOptions)
+			this->_shortcutOptions = std::make_unique<OptionsMenu>(this->_menu);
+		this->_shortcuts.enter(child);
+		this->_syncShortcutPage();
+	} else {
+		if (page == Page::ChatPopup) {
+			chatPopupMode = static_cast<ChatPopupMode>(selection);
+			this->_chatPopupModeTimer = 180;
+			if (chatPopupMode == CHAT_POPUP_NEVER) {
+				this->_chatOffset = 0;
+				this->_chatScrolledAwayFromBottom.store(false, std::memory_order_relaxed);
+				this->_chatTimer = 0;
+				this->_chatSeat.tint.a = 0;
+			}
+		} else if (page == Page::RatingCards) {
+			if (selection == 0)
+				this->_shortcutRatingNext = true;
+			else
+				this->_shortcutRatingToggle = true;
+		}
+		this->_shortcuts.hide();
+		this->_syncShortcutPage();
+	}
+	playSound(0x28);
+}
+
+void InLobbyMenu::_renderShortcuts()
+{
+	using LobbyShortcuts::Page;
+	if (!this->_shortcuts.visible)
+		return;
+	const auto page = this->_shortcuts.currentPage();
+	if (page == Page::Options)
+		this->_shortcutOptions->onRender();
+
+	if (this->_shortcutLanguage != chineseLanguage) {
+		this->_shortcutLanguage = chineseLanguage;
+		for (auto &label : this->_shortcutLabels)
+			label.texture.destroy();
+	}
+	const wchar_t *const english[] = {
+		L"Lobby shortcuts", L"Emotes", L"Quick messages", L"Chat Popup Settings", L"Lobby options", L"Rating cards",
+		L"All players", L"Battle players", L"Never",
+		L"Cycle nearby player (F8)", L"Toggle nearby cards (F10)",
+		L"F1: Hide / resume    Esc / B: Back    Enter / A: Select"
+	};
+	const wchar_t *const chinese[] = {
+		L"大厅快捷菜单", L"表情", L"快捷发言", L"聊天弹出设置", L"大厅选项", L"等级分卡片",
+		L"所有玩家", L"仅对战玩家", L"从不显示",
+		L"切换附近玩家（F8）", L"开关附近卡片（F10）",
+		L"F1：收起 / 恢复    Esc / 取消键：返回    Enter / 确认键：选择"
+	};
+	static_assert(std::size(english) == std::size(chinese));
+	static_assert(std::size(english) == std::tuple_size<decltype(_shortcutLabels)>::value);
+	const auto drawLabel = [&](unsigned index, int x, int y) {
+		auto &label = this->_shortcutLabels[index];
+		if (!label.texture.hasTexture()) {
+			const auto text = (chineseLanguage ? chinese : english)[index];
+			const SokuLib::Vector2i bounds{480, 24};
+			SokuLib::Vector2i size;
+			int texture = 0;
+			if (!createTextTexture(texture, text, lobbyData->getFont(index == 11 ? 12 : 16), bounds, &size))
+				return;
+			label.texture.setHandle(texture, bounds.to<unsigned>());
+			label.rect = {0, 0, size.x, size.y};
+			label.setSize(size.to<unsigned>());
+		}
+		label.setPosition({x, y});
+		label.draw();
+	};
+	if (page == Page::Options || page == Page::QuickMessages || page == Page::Emotes) {
+		drawLabel(11, 132, 439);
+		return;
+	}
+
+	const bool home = page == Page::Home;
+	const unsigned rows = home ? static_cast<unsigned>(Page::Count) - 1 : page == Page::ChatPopup ? 3u : 2u;
+	const unsigned selected = home ? this->_shortcutSelection : this->_shortcutActionSelection;
+	const unsigned first = home ? 1u : page == Page::ChatPopup ? 6u : 9u;
+	const int y = home ? 108 : 156;
+	SokuLib::DrawUtils::RectangleShape panel;
+	panel.setPosition({96, y});
+	panel.setSize({448, 88 + rows * 29});
+	panel.setBorderColor(SokuLib::Color{0x80, 0x98, 0xAC, 0xFF});
+	panel.setFillColor(SokuLib::Color{0x10, 0x18, 0x28, 0xF4});
+	panel.draw();
+	drawLabel(static_cast<unsigned>(page), 114, y + 12);
+	SokuLib::DrawUtils::RectangleShape highlight;
+	highlight.setPosition({108, y + 44 + static_cast<int>(selected) * 29});
+	highlight.setSize({424, 26});
+	highlight.setFillColor(SokuLib::Color{0x45, 0x62, 0x88, 0xD8});
+	highlight.draw();
+	for (unsigned row = 0; row < rows; ++row)
+		drawLabel(first + row, 120, y + 46 + static_cast<int>(row) * 29);
+	drawLabel(11, 114, y + 55 + static_cast<int>(rows) * 29);
+}
+
 void InLobbyMenu::_processHotkeyEvents()
 {
+	bool handledShortcutBack = false;
 	while (!this->_hotkeyEvents.empty()) {
 		auto event = this->_hotkeyEvents.front();
 		this->_hotkeyEvents.pop_front();
 		if (!event.pressed)
 			continue;
 
-		if (event.key == VK_F1) {
-			if (this->_editingText)
+		if (event.key == VK_F1 || event.key == VK_F2) {
+			const bool inLobby = SokuLib::sceneId == SokuLib::SCENE_TITLE &&
+				SokuLib::newSceneId == SokuLib::SCENE_TITLE;
+			if (this->_editingText || inputBoxShown ||
+				(this->_shortcuts.visible && this->_shortcuts.currentPage() == LobbyShortcuts::Page::Options &&
+				 this->_shortcutOptions && this->_shortcutOptions->hasActiveInput()))
 				continue;
-			if (this->_quickMessageMenuOpen) {
-				this->_quickMessageMenuOpen = false;
-				this->_emotePickerOpen = true;
-				this->_normalizeEmotePickerSelection();
-				playSound(0x27);
-			} else if (this->_emotePickerOpen) {
-				this->_emotePickerOpen = false;
-				playSound(0x29);
-			} else {
-				this->_emotePickerOpen = true;
-				this->_normalizeEmotePickerSelection();
-				playSound(0x28);
-			}
-			continue;
-		}
-		if (event.key == VK_F2) {
-			if (this->_editingText)
+			if (!this->_shortcuts.visible && (inLobby ? !this->_canOpenShortcuts() : !this->_connection->isInit()))
 				continue;
-			if (this->_emotePickerOpen) {
-				this->_emotePickerOpen = false;
-				this->_quickMessageMenuOpen = true;
-				playSound(0x27);
-			} else if (this->_quickMessageMenuOpen) {
-				this->_quickMessageMenuOpen = false;
-				playSound(0x29);
-			} else {
-				this->_quickMessageMenuOpen = true;
-				playSound(0x28);
-			}
+			if (event.key == VK_F2)
+				this->_shortcuts.toggleQuick();
+			else
+				this->_shortcuts.toggle();
+			this->_syncShortcutPage();
+			memset(this->keysPressed, 0, sizeof(this->keysPressed));
+			playSound(this->_shortcuts.visible ? 0x28 : 0x29);
 			continue;
 		}
 		if (event.key != VK_ESCAPE)
 			continue;
+		if (handledShortcutBack || this->_shortcuts.visible) {
+			this->_consumeEscape(event);
+			if (handledShortcutBack)
+				continue;
+			handledShortcutBack = true;
+			if (this->_shortcuts.currentPage() == LobbyShortcuts::Page::Options)
+				this->_shortcutOptionsBack = true;
+			else {
+				this->_shortcuts.back();
+				this->_syncShortcutPage();
+				playSound(0x29);
+			}
+			memset(this->keysPressed, 0, sizeof(this->keysPressed));
+			continue;
+		}
 		if (event.mapped) {
-			// Preserve the original controller/keymap behavior: B/X is only an
-			// Escape substitute in the emote picker. The quick-message menu and
-			// chat input merely block game input, just as before this refactor.
+			// Outside the lobby shortcuts, retain the battle emote picker behavior.
 			if (this->_emotePickerOpen) {
 				this->_emotePickerOpen = false;
 				playSound(0x29);
@@ -3646,7 +4250,7 @@ void InLobbyMenu::_updateEmotePicker()
 		(GetAsyncKeyState(VK_DOWN) & 0x8000) ||
 		(GetAsyncKeyState(VK_PRIOR) & 0x8000) ||
 		(GetAsyncKeyState(VK_NEXT) & 0x8000);
-	const bool acceptNavigation = !this->_emotePickerNavigationHeld;
+	const bool acceptNavigation = this->_shortcuts.visible || !this->_emotePickerNavigationHeld;
 
 	this->_emotePickerNavigationHeld = keyboardNavigationDown;
 	if (acceptNavigation && this->keysPressed[VK_LEFT])
@@ -3679,7 +4283,11 @@ void InLobbyMenu::_updateEmotePicker()
 			playSound(0x29);
 		else {
 			this->_sendEmote(emote);
-			this->_emotePickerOpen = false;
+			if (this->_shortcuts.visible) {
+				this->_shortcuts.hide();
+				this->_syncShortcutPage();
+			} else
+				this->_emotePickerOpen = false;
 			playSound(0x28);
 		}
 	}
@@ -3687,14 +4295,26 @@ void InLobbyMenu::_updateEmotePicker()
 
 void InLobbyMenu::_updateQuickMessageMenu()
 {
+	if (this->_shortcuts.visible) {
+		if (this->keysPressed[VK_UP] || this->keysPressed[VK_DOWN]) {
+			this->_shortcutQuickSelection = (this->_shortcutQuickSelection + (this->keysPressed[VK_UP] ? 8 : 1)) % 9;
+			playSound(0x27);
+		}
+	}
 	for (unsigned i = 0; i < 9; i++) {
-		if (!this->keysPressed['1' + i] && !this->keysPressed[VK_NUMPAD1 + i])
+		if (!this->keysPressed['1' + i] && !this->keysPressed[VK_NUMPAD1 + i] &&
+			!(this->_shortcuts.visible && this->keysPressed[VK_RETURN] && i == this->_shortcutQuickSelection))
 			continue;
 		if (quickMessages[i].empty())
 			playSound(0x29);
 		else {
 			this->_sendMessage(quickMessages[i]);
-			this->_quickMessageMenuOpen = false;
+			if (this->_shortcuts.visible) {
+				this->_shortcutQuickSelection = i;
+				this->_shortcuts.hide();
+				this->_syncShortcutPage();
+			} else
+				this->_quickMessageMenuOpen = false;
 			playSound(0x28);
 		}
 		return;
@@ -4156,11 +4776,13 @@ void InLobbyMenu::_showRatingQueryResult(const std::string &name, const Relative
 		return text.str();
 	};
 	std::string result = (chineseLanguage ? "[等级分] " : "[Rating] ") + name + "\n" +
-		(chineseLanguage ? "总分：" : "Overall: ") + score(rating.value) + " \xC2\xB1" + score(rating.deviation * 2.0);
+		(chineseLanguage ? "总分：" : "Overall: ") + score(rating.value) + " \xC2\xB1" + score(rating.deviation * 2.0) +
+		" (" + std::to_string(rating.games) + (chineseLanguage ? "局)" : " games)");
 	for (size_t i = 0; i < rating.characters.size() && i < 4; ++i) {
 		const auto &character = rating.characters[i];
 		const auto label = chineseLanguage ? convertEncoding<wchar_t, char, UTF16Decode, UTF8Encode>(ratingCharacterName(character.code)) : character.code;
-		result += "\n" + label + ": " + score(character.rating);
+		result += "\n" + label + ": " + score(character.rating) +
+			" (" + std::to_string(character.games) + (chineseLanguage ? "局)" : " games)");
 	}
 	this->_addMessageToList(0x00FFFF, 0, result);
 }
@@ -4257,7 +4879,7 @@ bool InLobbyMenu::_handleLocalHelp(const std::wstring &msg)
 		else if (_wcsicmp(argument.c_str(), L"tp") == 0)
 			helpText = L"/tp <玩家>：传送到指定玩家的位置。支持数字 ID 或准确的 @玩家名；冷却时间为60秒，在对战机、观战机或电梯内无法使用。\n示例：\n/tp 1\n/tp @PinkySmile";
 		else if (_wcsicmp(argument.c_str(), L"rating") == 0)
-			helpText = L"/rating <玩家>：查询等级分、偏差及最多四个常用角色评分。支持数字 ID 或 @玩家名，支持 Tab 和上下键联想；仅自己可见，不需要开启评分卡片。\n示例：\n/rating 1\n/rating @PinkySmile";
+			helpText = L"/rating <玩家>：查询等级分、偏差及最多四个常用角色评分，括号内为对局数。支持数字 ID 或 @玩家名，支持 Tab 和上下键联想；仅自己可见，不需要开启评分卡片。\n示例：\n/rating 1\n/rating @PinkySmile";
 		else if (_wcsicmp(argument.c_str(), L"block") == 0)
 			helpText = L"/block <玩家>：阻止该玩家以对战者身份连接你。支持数字 ID 或准确的 @玩家名。\n示例：\n/block 1\n/block @PinkySmile";
 		else if (_wcsicmp(argument.c_str(), L"blocklist") == 0)
@@ -4292,7 +4914,7 @@ bool InLobbyMenu::_handleLocalHelp(const std::wstring &msg)
 	if (!argument.empty() && argument.front() == L'/')
 		argument.erase(argument.begin());
 	if (_wcsicmp(argument.c_str(), L"rating") == 0) {
-		this->_addMessageToList(0xFFFF00, 0, "/rating <player>: Privately query overall rating, deviation and up to four character ratings. Use a numeric ID or @name; Tab and Up/Down completion is supported. Works with rating cards turned off.\nExample:\n/rating 1\n/rating @PinkySmile");
+		this->_addMessageToList(0xFFFF00, 0, "/rating <player>: Privately query overall rating, deviation and up to four character ratings. Parentheses show games played. Use a numeric ID or @name; Tab and Up/Down completion is supported. Works with rating cards turned off.\nExample:\n/rating 1\n/rating @PinkySmile");
 		return true;
 	}
 	if (_wcsicmp(argument.c_str(), L"tp") != 0 && _wcsicmp(argument.c_str(), L"block") != 0 && _wcsicmp(argument.c_str(), L"blocklist") != 0 && _wcsicmp(argument.c_str(), L"unblock") != 0)
@@ -4383,14 +5005,19 @@ bool InLobbyMenu::_handleLocalBlock(const std::wstring &msg)
 		show(0xFF0000, "玩家必须使用数字 ID 或准确的 @名称。", "Player must be an id or an exact @name.");
 		return true;
 	}
+	const auto result=removing ? Blocklist::remove(name) : Blocklist::add(name);
+	if (result==Blocklist::EditResult::SaveFailed) {
+		show(0xFF0000, "无法保存屏蔽名单。", "Could not save the block list.");
+		return true;
+	}
 	if (removing) {
-		if (Blocklist::remove(name)) {
+		if (result==Blocklist::EditResult::Saved) {
 			show(0x00FFFF, "已从屏蔽名单移除：" + name, "Removed from the block list: " + name);
 			this->_syncBlocklistToServer();
 		} else
 			show(0xFF0000, "屏蔽名单中没有：" + name, "Not found in the block list: " + name);
 	} else {
-		auto added = Blocklist::add(name);
+		const auto added=result==Blocklist::EditResult::Saved;
 		this->_syncBlocklistToServer();
 		bool recentOpponent = false;
 		{
@@ -4438,9 +5065,10 @@ void InLobbyMenu::_syncBlocklistToServer()
 
 void InLobbyMenu::_probeBlocklistServer()
 {
-	// Deployed block-enabled servers may implement synchronization and IP lookup
-	// without implementing the later capability response. Optimistically use the
-	// private commands; errors from genuinely old servers are hidden above.
+	// Some deployed block-enabled servers predate BLOCKCAP1 but already support
+	// list synchronization and opponent-IP lookup. Optimistically enable the
+	// private commands; truly old servers only return hidden errors, which the
+	// message handler suppresses.
 	this->_serverBlocklistSupported = true;
 	Lobbies::PacketMessage packet{0, 0, "/__blockcap"};
 	this->_connection->send(&packet, sizeof(packet));
@@ -4472,6 +5100,7 @@ std::optional<std::string> InLobbyMenu::_getBlacklistedBattlePlayer(unsigned mac
 	}
 
 	// Two occupied battle seats mean that pressing Z is a spectate request.
+	// Blocking affects opponents, not spectators, so preserve that interaction.
 	if (battlePlayers >= 2 || !blockedPlayer)
 		return std::nullopt;
 	return blockedPlayer->name;
@@ -4605,6 +5234,8 @@ void InLobbyMenu::updateChat(bool inGame)
 		SokuLib::sceneId == SokuLib::SCENE_BATTLESV ||
 		SokuLib::newSceneId == SokuLib::SCENE_BATTLECL ||
 		SokuLib::newSceneId == SokuLib::SCENE_BATTLESV;
+	if (outsideLobby)
+		this->_updateShortcuts(true);
 	this->_inputBoxUpdate(blockChatInput);
 	if (this->_chatPopupModeTimer)
 		this->_chatPopupModeTimer--;
@@ -4991,6 +5622,8 @@ void InLobbyMenu::renderChat()
 	if (this->_chatPopupModeTimer)
 		this->_renderChatPopupMode();
 	this->_renderBattleChatHint();
+	if (!this->_inLobbyRender)
+		this->_renderShortcuts();
 }
 
 void InLobbyMenu::_renderEmotePicker()
@@ -5081,8 +5714,17 @@ void InLobbyMenu::_renderQuickMessageMenu()
 	panel.setBorderColor(SokuLib::Color{0x80, 0x88, 0x98, 0xFF});
 	panel.setFillColor(SokuLib::Color{0x12, 0x16, 0x20, 0xE8});
 	panel.draw();
+	if (this->_shortcuts.visible) {
+		SokuLib::DrawUtils::RectangleShape highlight;
+		highlight.setPosition({panelX + 6, panelY + 8 + static_cast<int>(this->_shortcutQuickSelection) * 31});
+		highlight.setSize({panelWidth - 12, 26});
+		highlight.setFillColor(SokuLib::Color{0x45, 0x62, 0x88, 0xD8});
+		highlight.draw();
+	}
 	for (unsigned i = 0; i < 9; i++) {
 		if (!this->_quickMessageSprites[i].texture.hasTexture()) continue;
+		this->_quickMessageSprites[i].tint = quickMessages[i].empty() ?
+			SokuLib::Color{0x80, 0x80, 0x80, 0xFF} : SokuLib::Color::White;
 		this->_quickMessageSprites[i].setPosition({
 			panelX + padding,
 			panelY + padding + static_cast<int>(i) * 31
@@ -5115,12 +5757,17 @@ void InLobbyMenu::_renderChatPopupMode()
 
 bool InLobbyMenu::isInputing()
 {
-	return this->_editingText || this->_emotePickerOpen || this->_quickMessageMenuOpen;
+	return this->_editingText || this->_emotePickerOpen || this->_quickMessageMenuOpen || this->_shortcuts.visible;
 }
 
-bool InLobbyMenu::isEmotePickerOpen() const
+bool InLobbyMenu::isShortcutPanelOpen() const
 {
-	return this->_emotePickerOpen;
+	return this->_shortcuts.visible;
+}
+
+bool InLobbyMenu::usesPickerNavigation() const
+{
+	return this->_emotePickerOpen && !this->_shortcuts.visible;
 }
 
 void InLobbyMenu::routePendingHotkeys()
@@ -5128,6 +5775,13 @@ void InLobbyMenu::routePendingHotkeys()
 	if (GetForegroundWindow() != SokuLib::window)
 		return;
 	std::lock_guard<std::mutex> lock(this->keyTimersMutex);
+	if (this->_shortcuts.visible && SokuLib::sceneId == SokuLib::SCENE_TITLE && SokuLib::newSceneId != SokuLib::SCENE_TITLE) {
+		this->_shortcuts.hide();
+		this->_shortcutOptionsBack = false;
+		this->_syncShortcutPage();
+		if (inputBoxShown && this->_shortcuts.currentPage() == LobbyShortcuts::Page::Options)
+			closeInputDialog();
+	}
 	this->_processHotkeyEvents();
 }
 
@@ -5519,6 +6173,7 @@ InLobbyMenu::EscapeOwner InLobbyMenu::_classifyEscapeOwner() const
 {
 	if (
 		this->_editingText ||
+		this->_shortcuts.visible ||
 		this->_emotePickerOpen ||
 		this->_quickMessageMenuOpen ||
 		(this->_hostlist && SokuLib::sceneId == SokuLib::SCENE_TITLE && SokuLib::newSceneId == SokuLib::SCENE_TITLE)
@@ -5565,6 +6220,8 @@ void InLobbyMenu::onInputFocusLost()
 	this->_keyboardEscapeDown = false;
 	this->_mappedEscapeDown = false;
 	this->_hotkeyEvents.clear();
+	this->_shortcutInput = {};
+	this->_shortcutOptionsBack = false;
 	memset(this->keysPressed, 0, sizeof(this->keysPressed));
 }
 
@@ -5577,9 +6234,8 @@ void InLobbyMenu::setMappedEscapeDown(bool down)
 	if (!down)
 		return;
 
-	// Outside the emote picker B/X belongs to the game. In particular,
-	// it must keep its original meaning at an arcade machine and in native scenes.
-	if (!this->_emotePickerOpen) {
+	// B/X only becomes Back while a lobby panel owns the controls.
+	if (!this->_emotePickerOpen && !this->_shortcuts.visible) {
 		this->_mappedEscapeGeneration = 0;
 		return;
 	}
@@ -5702,76 +6358,107 @@ void InLobbyMenu::_startHosting()
 {
 	auto ranked = this->_connection->getMe()->settings.hostPref & Lobbies::HOSTPREF_PREFER_RANKED;
 
-	this->_parent->setupHost(hostPort, true);
-	if (this->_hostThread.joinable())
-		this->_hostThread.join();
-	this->_hostThread = std::thread{[this, ranked]{
-		std::string converted;
-		std::string ip;
-		try {
-			ip = getMyIp();
-		} catch (std::exception &e) {
-			this->_addMessageToList(0xFF0000, 0, localizeLobbyMessage(std::string("Failed to get public IP: ") + e.what()));
-			return;
+	const bool allowSpectatorsForThisHost = allowSpectators;
+	_hostRegistrations.cancel();
+	this->_parent->setupHost(hostPort, allowSpectatorsForThisHost);
+	if (!allowSpectatorsForThisHost)
+		return;
+	// Capture game/profile/configuration data on the game thread.
+	HostRegistration job;
+	job.port = hostPort;
+	job.url = hostlistUrl;
+	job.reportToKonni = reportToKonni;
+	job.chinese = chineseLanguage;
+	th123intl::ConvertCodePage(th123intl::GetTextCodePage(), SokuLib::profile1.name.operator std::string(), CP_UTF8, job.profileName);
+	std::string name = "+???";
+	for (int i = 0; i < sizeof(versionNames) / sizeof(*versionNames); i++) {
+		if (memcmp(versions[i], (unsigned char *)0x858B80, 16) == 0) {
+			name = versionNames[i];
+			break;
 		}
+	}
+	job.message = "[" + name + "] SokuLobbies " + std::string(modVersion) + ": Waiting in " + _roomName + " | " + (ranked ? "ranked" : "casual");
+	if (!_konniThread.joinable())
+		_konniThread = std::thread(&InLobbyMenu::_runWorker, this, &InLobbyMenu::_konniRegistrationLoop, "Konni registration");
+	if (!_hostThread.joinable())
+		_hostThread = std::thread(&InLobbyMenu::_runWorker, this, &InLobbyMenu::_hostRegistrationLoop, "host registration");
+	_hostRegistrations.replace(std::move(job));
+}
 
-		unsigned short port = hostPort;
-		auto dup = strdup(ip.c_str());
-		char *pos = strchr(dup, ':');
-		std::string name;
-
-		for (int i = 0; i < sizeof(versionNames) / sizeof(*versionNames); i++) {
-			if (memcmp(versions[i], (unsigned char *)0x858B80, 16) == 0) {
-				name = versionNames[i];
-				break;
+void InLobbyMenu::_hostRegistrationLoop()
+{
+	while (auto task = _hostRegistrations.take()) {
+		auto &job = task->value;
+		auto *running = task->running.get();
+		runClientWorker([&] {
+			std::string host;
+			try { host = getMyIp(running); }
+			catch (const std::exception &e) {
+				if (*running) _addMessageToList(0xFF0000, 0, localizeLobbyMessage(std::string("Failed to get public IP: ") + e.what()));
+				return;
 			}
-		}
-		if (name.empty())
-			name = "+???";
-
-		if (pos) {
-			try {
-				port = std::stoul(pos + 1);
-			} catch (std::exception &e) {
-				puts(e.what());
+			if (!*running) return;
+			auto port = job.port;
+			const auto separator = host.find(':');
+			if (separator != std::string::npos) {
+				try { port = static_cast<unsigned short>(std::stoul(host.substr(separator + 1))); }
+				catch (const std::exception &e) { puts(e.what()); }
+				host.resize(separator);
 			}
-			*pos = 0;
-		}
-		printf("Putting hostlist %s:%u\n", dup, port);
-		th123intl::ConvertCodePage(th123intl::GetTextCodePage(), SokuLib::profile1.name.operator std::string(), CP_UTF8, converted);
-		nlohmann::json data = {
-			{"profile_name", converted},
-			{"message", "[" + name + "] SokuLobbies " + std::string(modVersion) + ": Waiting in " + this->_roomName + " | " + (ranked ? "ranked" : "casual")},
-			{"host", dup},
-			{"port", port}
-		};
-
-		free(dup);
-		const std::string payload = data.dump();
-		try {
-			const bool ownHostlist = std::string(hostlistUrl) == "http://43.136.23.115:5500/games";
-			lobbyData->httpRequest(hostlistUrl, "PUT", payload, 20000L, nullptr,
-				ownHostlist ? "a4e9c701d83b4f2695ac7e1d0b38f642" : "");
-			this->_addMessageToList(0x00FF00, 0, "Broadcast to hostlist successful");
-		} catch (std::exception &e) {
-			std::string error = e.what();
-			if (!chineseLanguage)
-				this->_addMessageToList(0xFF0000, 0, "Hostlist error: " + error);
-			else if (error.find("HTTP 400") != std::string::npos && error.find("couldn't connect to host") != std::string::npos)
-				this->_addMessageToList(0xFF0000, 0, "\u521B\u5EFA\u8FDE\u63A5\u5931\u8D25\uFF1A\u8BF7\u786E\u8BA4\u4F60\u5DF2\u7ECF\u4F7F\u7528 swarm \u5EFA\u7ACB\u4E3B\u673A\uFF0C\u6709\u7591\u95EE\u53EF\u67E5\u770B wiki.514.live\u7F51\u7AD9\u8054\u673A\u6559\u7A0B\u3002");
-			else
-				this->_addMessageToList(0xFF0000, 0, "\u521B\u5EFA\u8FDE\u63A5\u5931\u8D25\uFF1A" + error);
-		}
-		// Keep the original Konni registration independent of the configured
-		// hostlist. Its availability must never make our own hostlist fail.
-		if (reportToKonni && std::string(hostlistUrl) != "https://konni.delthas.fr/games") {
+			nlohmann::json data = {{"profile_name", job.profileName}, {"message", job.message}, {"host", host}, {"port", port}, {"publish_konni", job.reportToKonni}};
+			const std::string payload = data.dump();
+			auto legacyData = data;
+			legacyData.erase("publish_konni");
+			const auto konniPayload = legacyData.dump();
 			try {
-				lobbyData->httpRequest("https://konni.delthas.fr/games", "PUT", payload, 2500L);
+				bool ownHostlist = job.url == "http://43.136.23.115:5500/games";
+#ifdef SOKU_SPECTATOR_TEST_CLIENT
+				ownHostlist = ownHostlist || job.url == "http://43.136.23.115:5504/games";
+#endif
+				const auto response = lobbyData->httpRequest(job.url, "PUT",
+					job.url == "https://konni.delthas.fr/games" ? konniPayload : payload, 20000L, false, running,
+					ownHostlist ? "a4e9c701d83b4f2695ac7e1d0b38f642" : "");
+				// Explicit acknowledgement delegates publishing. A failed/ambiguous
+				// registration must not race a second PUT to a different registrar.
+				if (*running && job.reportToKonni && job.url != "https://konni.delthas.fr/games" &&
+					!hostlistManagesKonni(response))
+					_hostRegistrations.konni.replace(KonniRegistration{konniPayload, task->running});
+				if (*running) _addMessageToList(0x00FF00, 0, "Broadcast to hostlist successful");
 			} catch (const std::exception &e) {
-				printf("Konni registration unavailable: %s\n", e.what());
+				if (!*running) return;
+				std::string error = e.what();
+				if (!job.chinese)
+					_addMessageToList(0xFF0000, 0, "Hostlist error: " + error);
+				else if (error.find("HTTP 400") != std::string::npos && error.find("couldn't connect to host") != std::string::npos)
+					_addMessageToList(0xFF0000, 0, "创建连接失败：请确认你已经使用 swarm 建立主机，有疑问可查看 wiki.514.live网站联机教程。");
+				else _addMessageToList(0xFF0000, 0, "创建连接失败：" + error);
 			}
+		}, [this, &job, running](const char *reason) {
+			fprintf(stderr, "Hostlist worker failed: %s\n", reason);
+			if (*running) _addMessageToList(0xFF0000, 0, job.chinese ? "创建连接失败，请重试。" : "Host registration failed; please retry.");
+		}, [] {});
+	}
+}
+
+void InLobbyMenu::_konniRegistrationLoop()
+{
+	while (auto task = _hostRegistrations.konni.take()) {
+		auto *running = task->running.get();
+		for (unsigned attempt = 0; attempt < 3 && *running && *task->value.hostRunning; ++attempt) {
+			try {
+				lobbyData->httpRequest("https://konni.delthas.fr/games", "PUT", task->value.payload, 10000L, false, running);
+				break;
+			} catch (const std::exception &error) {
+				if (!*running || !*task->value.hostRunning) break;
+				printf("Konni registration attempt %u/3 failed: %s\n", attempt + 1, error.what());
+			}
+			// Bound retries and allow the usual host/room cancellation to wake
+			// promptly even while the configured hostlist is still awaiting HTTP.
+			if (attempt < 2)
+				for (unsigned tick = 0; tick < (attempt + 1) * 10 && *running && *task->value.hostRunning; ++tick)
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
-	}};
+	}
 }
 
 void InLobbyMenu::addString(wchar_t *str, size_t size)

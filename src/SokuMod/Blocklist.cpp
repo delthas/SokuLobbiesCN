@@ -81,7 +81,17 @@ namespace {
 		return true;
 	}
 
-	bool saveLocked()
+	struct FileLock {
+		HANDLE handle;
+		FileLock() {
+			auto path=blocklistPath;
+			path+=L".lock";
+			handle=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+		}
+		~FileLock() { if (handle!=INVALID_HANDLE_VALUE) CloseHandle(handle); }
+	};
+
+	bool writeLocked()
 	{
 		nlohmann::json root;
 		root["version"] = 1;
@@ -98,6 +108,8 @@ namespace {
 			root["entries"].push_back({{"name", name}, {"ips", ips}});
 		}
 		auto payload = root.dump();
+		if (payload.size() > 4*1024*1024)
+			return false;
 		auto payloadChecksum = checksum(payload);
 		transform(payload);
 		auto temporary = blocklistPath;
@@ -110,14 +122,11 @@ namespace {
 			write32(file, static_cast<uint32_t>(payload.size()));
 			write32(file, payloadChecksum);
 			file.write(payload.data(), payload.size());
+			file.close();
 			if (!file)
 				return false;
 		}
-		std::error_code error;
-		std::filesystem::remove(blocklistPath, error);
-		error.clear();
-		std::filesystem::rename(temporary, blocklistPath, error);
-		return !error;
+		return MoveFileExW(temporary.c_str(), blocklistPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 	}
 
 	bool loadBinaryLocked()
@@ -151,6 +160,28 @@ namespace {
 					ips.insert(ip);
 		}
 		return true;
+	}
+
+	template<class Edit>
+	Blocklist::EditResult editLocked(Edit edit)
+	{
+		using Result=Blocklist::EditResult;
+		FileLock file;
+		if (file.handle==INVALID_HANDLE_VALUE) return Result::SaveFailed;
+		auto previous=std::move(blockedEntries);
+		blockedEntries.clear();
+		try {
+			if (std::filesystem::exists(blocklistPath) && !loadBinaryLocked())
+				throw std::runtime_error("Invalid block list");
+			const bool changed=edit();
+			if (!changed || writeLocked()) {
+				rebuildAddressesLocked();
+				return changed ? Result::Saved : Result::Unchanged;
+			}
+		} catch (...) {}
+		blockedEntries=std::move(previous);
+		rebuildAddressesLocked();
+		return Result::SaveFailed;
 	}
 }
 
@@ -216,11 +247,14 @@ void Blocklist::initialize(const std::filesystem::path &moduleFolder)
 		}
 	}
 	rebuildAddressesLocked();
-	if (migrated && saveLocked()) {
-		std::error_code error;
-		std::filesystem::remove(legacyJsonPath, error);
-		std::filesystem::remove(legacyNamesPath, error);
-		std::filesystem::remove(legacyIpsPath, error);
+	if (migrated) {
+		FileLock migrationLock;
+		if (migrationLock.handle!=INVALID_HANDLE_VALUE && !std::filesystem::exists(blocklistPath) && writeLocked()) {
+			std::error_code error;
+			std::filesystem::remove(legacyJsonPath, error);
+			std::filesystem::remove(legacyNamesPath, error);
+			std::filesystem::remove(legacyIpsPath, error);
+		}
 	}
 }
 
@@ -230,23 +264,17 @@ bool Blocklist::contains(const std::string &name)
 	return blockedEntries.find(name) != blockedEntries.end();
 }
 
-bool Blocklist::add(const std::string &name)
+Blocklist::EditResult Blocklist::add(const std::string &name)
 {
 	std::lock_guard<std::mutex> lock(blocklistMutex);
-	if (name.empty() || !blockedEntries.emplace(name, std::unordered_set<std::string>{}).second)
-		return false;
-	saveLocked();
-	return true;
+	if (name.empty()) return EditResult::Unchanged;
+	return editLocked([&] { return blockedEntries.try_emplace(name).second; });
 }
 
-bool Blocklist::remove(const std::string &name)
+Blocklist::EditResult Blocklist::remove(const std::string &name)
 {
 	std::lock_guard<std::mutex> lock(blocklistMutex);
-	if (!blockedEntries.erase(name))
-		return false;
-	rebuildAddressesLocked();
-	saveLocked();
-	return true;
+	return editLocked([&] { return blockedEntries.erase(name)!=0; });
 }
 
 std::vector<std::string> Blocklist::list()
@@ -279,12 +307,10 @@ bool Blocklist::addIp(const std::string &name, const std::string &ip)
 	std::lock_guard<std::mutex> lock(blocklistMutex);
 	if (name.empty() || !validIp(ip))
 		return false;
-	auto &ips = blockedEntries[name];
-	auto inserted = ips.insert(ip).second;
-	blockedAddresses.insert(inet_addr(ip.c_str()));
-	if (inserted)
-		saveLocked();
-	return inserted;
+	return editLocked([&] {
+		const auto entry=blockedEntries.find(name);
+		return entry!=blockedEntries.end() && entry->second.insert(ip).second;
+	})==EditResult::Saved;
 }
 
 bool Blocklist::containsIp(uint32_t address)

@@ -1,0 +1,49 @@
+{
+  "intro": {
+    "file": "assets/arcades/v2/intro.png",
+    "frames": 437,
+    "sizeX": 32,
+    "sizeY": 24,
+    "rate": 30
+  },
+  "select": {
+    "file": "assets/arcades/v2/select.png",
+    "frames": 1,
+    "sizeX": 32,
+    "sizeY": 24,
+    "rate": 30
+  },
+  "hostlist": {
+    "file": "assets/arcades/v2/hostlist.png",
+    "frames": 1,
+    "sizeX": 32,
+    "sizeY": 24,
+    "rate": 30
+  },
+  "games": [
+    {
+      "file": "assets/arcades/v2/loading.png",
+      "frames": 1,
+      "sizeX": 32,
+      "sizeY": 24,
+      "loop": true,
+      "rate": 30
+    }
+  ],
+  "arcades": [
+    {
+      "file": "assets/arcades/v2/arcade_old.png",
+      "frames": 14,
+      "rate": 10,
+      "offsetX": 15,
+      "offsetY": 19
+    },
+    {
+      "file": "assets/arcades/v2/arcade1.png",
+      "frames": 8,
+      "rate": 10,
+      "offsetX": 15,
+      "offsetY": 19
+    }
+  ]
+}

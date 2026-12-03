@@ -12,6 +12,8 @@
 #include <unordered_map>
 #include <utility>
 #include <cstdio>
+#include <memory>
+
 
 // Publish cancellation under the same lock used by the waiter, so a notify
 // cannot fall between checking the flag and entering wait().
@@ -19,6 +21,53 @@ inline void stopClientWaiter(std::atomic_bool &running, std::mutex &mutex, std::
 	{ std::lock_guard<std::mutex> lock(mutex); running = false; }
 	wake.notify_all();
 }
+
+// One active task and one replaceable pending task. Replacing cancels the old
+// task without joining its thread on the game thread.
+template<class Value>
+class ClientLatestTaskQueue {
+public:
+	struct Task { Value value; std::shared_ptr<std::atomic_bool> running; };
+	void replace(Value value) {
+		auto running = std::make_shared<std::atomic_bool>(true);
+		{
+			std::lock_guard<std::mutex> lock(_mutex);
+			if (_stopping) return;
+			if (_active) *_active = false;
+			_pending.emplace(Task{std::move(value), running});
+			_active = std::move(running);
+		}
+		_wake.notify_one();
+	}
+	std::optional<Task> take() {
+		std::unique_lock<std::mutex> lock(_mutex);
+		_wake.wait(lock, [&] { return _stopping || _pending.has_value(); });
+		if (_stopping) return std::nullopt;
+		auto task = std::move(_pending);
+		_pending.reset();
+		return task;
+	}
+	void cancel() {
+		std::lock_guard<std::mutex> lock(_mutex);
+		if (_active) *_active = false;
+		_pending.reset();
+	}
+	void stop() {
+		{
+			std::lock_guard<std::mutex> lock(_mutex);
+			_stopping = true;
+			if (_active) *_active = false;
+			_pending.reset();
+		}
+		_wake.notify_all();
+	}
+private:
+	std::mutex _mutex;
+	std::condition_variable _wake;
+	bool _stopping = false;
+	std::optional<Task> _pending;
+	std::shared_ptr<std::atomic_bool> _active;
+};
 
 template<class Cleanup>
 class ClientConstructionGuard {

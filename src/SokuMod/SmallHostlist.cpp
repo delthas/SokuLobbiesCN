@@ -14,6 +14,7 @@
 #include "nlohmann/json.hpp"
 #include "data.hpp"
 #include "SmallHostlist.hpp"
+#include "HostlistScore.hpp"
 #include "LobbyData.hpp"
 #include "createUTFTexture.hpp"
 #include "encodingConverter.hpp"
@@ -365,6 +366,15 @@ void SmallHostlist::requestStop()
 	this->_wakeCondition.notify_all();
 }
 
+void SmallHostlist::showStatusError(const std::string &message)
+{
+	std::lock_guard<std::mutex> lock(this->_errorMutex);
+	if (this->_errorMsg)
+		free(this->_errorMsg);
+	this->_errorMsg = strdup(message.c_str());
+	this->_errorIsStatus = true;
+}
+
 bool SmallHostlist::isStopped() const
 {
 	return this->_workerStopped;
@@ -490,12 +500,14 @@ bool SmallHostlist::update()
 	this->_errorMutex.lock();
 	if (this->_errorMsg) {
 		auto errorMsg = this->_errorMsg;
+		auto statusError = this->_errorIsStatus;
 		SokuLib::Vector2i size{0, 0};
 
 		this->_errorMsg = nullptr;
+		this->_errorIsStatus = false;
 		this->_errorMutex.unlock();
 		if (*errorMsg)
-			this->_error.texture.createFromText(("Refresh error: " + std::string(errorMsg)).c_str(), lobbyData->getFont(12), {540, 20}, &size);
+			this->_error.texture.createFromText((statusError ? std::string(errorMsg) : "Refresh error: " + std::string(errorMsg)).c_str(), lobbyData->getFont(12), {540, 20}, &size);
 		else
 			this->_error.texture.destroy();
 		free(errorMsg);
@@ -606,7 +618,7 @@ void SmallHostlist::render()
 	for (auto &elem : this->_foreground)
 		elem->render();
 	this->_entriesMutex.lock();
-	(&this->_hosting)[this->_spectator].draw();
+	(this->_spectator ? this->_playing : this->_hosting).draw();
 	if (!this->_spectator) {
 		auto start = (std::min)(this->_hostOffset, static_cast<unsigned>(this->_hostEntries.size() > 0 ? this->_hostEntries.size() - 1 : 0));
 		auto end = (std::min)(this->_hostEntries.size(), static_cast<size_t>(start + MAX_VISIBLE_ENTRIES));
@@ -701,6 +713,18 @@ void SmallHostlist::render()
 					p2 = &lobbyData->emotes[0];
 				} else
 					p2 = chr2->second;
+
+				// Emote sprites are shared with the chat bubbles and the
+				// achievements menu, which draw them tinted (a bubble fades to
+				// alpha 0) and cropped. Reset both here, otherwise a portrait
+				// that was shown in chat last can be drawn invisible.
+				for (auto *portrait : {p1, p2}) {
+					portrait->sprite.rect.left = 0;
+					portrait->sprite.rect.top = 0;
+					portrait->sprite.rect.width = portrait->sprite.texture.getSize().x;
+					portrait->sprite.rect.height = portrait->sprite.texture.getSize().y;
+					portrait->sprite.tint = SokuLib::Color::White;
+				}
 				p1->sprite.setSize({16, 16});
 				p1->sprite.setPosition(entry.names.getPosition() - SokuLib::Vector2i{36, 0});
 				p1->sprite.draw();
@@ -742,6 +766,7 @@ void SmallHostlist::_refreshHostlist()
 			"GET",
 			"",
 			20000L,
+			false,
 			&this->_running
 		);
 		if (!this->_running)
@@ -765,7 +790,7 @@ void SmallHostlist::_refreshHostlist()
 				entry->country1 = j["host_country"];
 				entry->country2 = j["client_country"];
 				entry->namesStr = limitWideStr(decodeHostlistName(j["host_name"].get<std::string>(), entry->country1), 10) +
-					L"|" + limitWideStr(decodeHostlistName(j["client_name"].get<std::string>(), entry->country2), 10);
+					hostlistScoreSeparator(j) + limitWideStr(decodeHostlistName(j["client_name"].get<std::string>(), entry->country2), 10);
 				entry->ip = j["ip"];
 				entry->port = std::stoul(entry->ip.substr(entry->ip.find_last_of(':') + 1));
 				entry->ip = entry->ip.substr(0, entry->ip.find_last_of(':'));
@@ -817,6 +842,7 @@ void SmallHostlist::_refreshHostlist()
 		if (this->_errorMsg)
 			free(this->_errorMsg);
 		this->_errorMsg = strdup("");
+		this->_errorIsStatus = false;
 		this->_errorMutex.unlock();
 	} catch (std::exception &e) {
 		if (!this->_running)
@@ -825,6 +851,7 @@ void SmallHostlist::_refreshHostlist()
 		if (this->_errorMsg)
 			free(this->_errorMsg);
 		this->_errorMsg = strdup(e.what());
+		this->_errorIsStatus = false;
 		this->_errorMutex.unlock();
 		printf("Failed to refresh hostlist: %s\n", e.what());
 	}

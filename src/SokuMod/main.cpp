@@ -330,6 +330,9 @@ unsigned opponentChatColor = 0x7FA6D9;
 unsigned ownChatColor = 0x90EE90;
 bool showTextBubbles = true;
 bool relativeRatingsEnabled = false;
+bool allowSpectators = true;
+bool defaultWideView = false;
+unsigned lobbyBackgroundMode = 0;
 unsigned relativeRatingMode = 0;
 bool relativeRatingShowOwn = true;
 bool relativeRatingMarkers = false;
@@ -444,9 +447,11 @@ int __fastcall ConnectOnProcess(SokuLib::MenuConnect *This)
 			return false;
 		}
 
+	const bool wasLobbyMode = activated;
 	auto res = (activated ? menu->onProcess() : (This->*og_ConnectOnProcess)()) & 0xFF;
 
-	if (*(byte*)0x0448e4a != 0x30 && SokuLib::inputMgrs.input.changeCard == 1 && !inputBoxShown) {
+	if (res && activated == wasLobbyMode && *(byte*)0x0448e4a != 0x30 &&
+		SokuLib::inputMgrs.input.changeCard == 1 && !inputBoxShown) {
 		playSound(0x28);
 		activated = !activated;
 		if (activated)
@@ -888,8 +893,10 @@ void loadSoku2Config()
 	wchar_t setting_path[MAX_PATH];
 	auto arg_list = std::unique_ptr<wchar_t *, decltype(&LocalFree)>(CommandLineToArgvW(GetCommandLineW(), &argc), LocalFree);
 
-	if (!arg_list)
+	if (!arg_list) {
+		MessageBoxA(nullptr, "Failed to parse command line (CommandLineToArgvW).", "SokuLobbies init error", MB_ICONERROR);
 		return;
+	}
 
 	wcsncpy(app_path, arg_list.get()[0], MAX_PATH);
 	PathRemoveFileSpecW(app_path);
@@ -942,12 +949,14 @@ void loadSoku2Config()
 static void __fastcall KeymapManagerSetInputs(SokuLib::KeymapManager *This)
 {
 	(This->*s_origKeymapManager_SetInputs)();
-	if (activeMenu)
+	if (activeMenu) {
 		activeMenu->setMappedEscapeDown(This->input.b != 0);
+		activeMenu->captureShortcutInput(This->input);
+	}
 	if (activeMenu && activeMenu->isInputing()) {
 		std::lock_guard<std::mutex> lock(activeMenu->keyTimersMutex);
 
-		if (activeMenu->isEmotePickerOpen()) {
+		if (activeMenu->usesPickerNavigation()) {
 			if (This->input.horizontalAxis == -1)
 				activeMenu->keysPressed[VK_LEFT] = true;
 			else if (This->input.horizontalAxis == 1)
@@ -1072,6 +1081,13 @@ extern "C" __declspec(dllexport) bool Initialize(HMODULE hMyModule, HMODULE hPar
 	GetPrivateProfileStringW(L"Lobby", L"Host", L"pinkysmile.fr", servHostW, sizeof(servHost) / sizeof(*servHost), profilePath);
 	GetPrivateProfileStringW(L"Lobby", L"HostlistUrl", L"http://43.136.23.115:5500/games", hostlistUrlW, sizeof(hostlistUrlW) / sizeof(*hostlistUrlW), profilePath);
 	reportToKonni = GetPrivateProfileIntW(L"Lobby", L"ReportToKonni", 1, profilePath) != 0;
+	allowSpectators = GetPrivateProfileIntW(L"Lobby", L"AllowSpectators", 1, profilePath) != 0;
+	const auto oldBackgroundMode = GetPrivateProfileIntW(L"Lobby", L"SimpleLobbyBackground", 0, profilePath)
+		? SimpleLobbyBackground : 0u;
+	lobbyBackgroundMode = GetPrivateProfileIntW(L"Lobby", L"LobbyBackgroundMode", oldBackgroundMode, profilePath);
+	if (lobbyBackgroundMode >= FirstCustomLobbyBackground + CustomLobbyBackgroundCount)
+		lobbyBackgroundMode = 0;
+	defaultWideView = GetPrivateProfileIntW(L"Lobby", L"DefaultWideView", 0, profilePath) != 0;
 	GetPrivateProfileStringW(L"Lobby", L"RedirectIp", L"localhost", redirectIpW, sizeof(redirectIp) / sizeof(*redirectIp), profilePath);
 	servPort = GetPrivateProfileIntW(L"Lobby", L"Port", 5254, profilePath);
 	hostPort = GetPrivateProfileIntW(L"Lobby", L"HostPort", 10800, profilePath);

@@ -3,6 +3,7 @@
 //
 
 #include <fstream>
+#include <algorithm>
 #include <filesystem>
 #include <Packet.hpp>
 #include "nlohmann/json.hpp"
@@ -423,6 +424,41 @@ void LobbyData::saveAchievements()
 	delete[] buffer;
 }
 
+std::filesystem::path LobbyData::customBackgroundFolder(unsigned mode)
+{
+	return std::filesystem::path(profileFolderPath) / "custom-backgrounds" /
+		std::to_string(mode - FirstCustomLobbyBackground + 1);
+}
+
+void LobbyData::Background::prepareCustomImages(unsigned mode)
+{
+	if (loadedBackgroundMode == mode) return;
+	customImages.clear();
+	loadedBackgroundMode = mode;
+	if (mode < FirstCustomLobbyBackground) return;
+
+	const auto folder = LobbyData::customBackgroundFolder(mode);
+	for (const auto &[original, relativePath] : imagePaths) {
+		const auto path = folder / relativePath;
+		std::error_code error;
+		if (!std::filesystem::is_regular_file(path, error)) continue;
+		auto image = customImages.try_emplace(original).first;
+		if (!image->second.texture.loadFromFile(path.string().c_str())) {
+			customImages.erase(image);
+			continue;
+		}
+		const auto size = image->second.texture.getSize();
+		image->second.setSize(original->getSize());
+		image->second.rect = {0, 0, static_cast<int>(size.x), static_cast<int>(size.y)};
+	}
+}
+
+SokuLib::DrawUtils::Sprite *LobbyData::Background::imageFor(SokuLib::DrawUtils::Sprite *original)
+{
+	const auto custom = customImages.find(original);
+	return custom == customImages.end() ? original : &custom->second;
+}
+
 void LobbyData::_loadBackgrounds()
 {
 	std::filesystem::path folder = profileFolderPath;
@@ -440,10 +476,22 @@ void LobbyData::_loadBackgrounds()
 		this->backgrounds.emplace_back();
 
 		auto &bg = this->backgrounds.back();
+		auto loadImage = [&](const std::string &relativePath) {
+			auto &image = bg.images.emplace_back();
+			bg.imagePaths.emplace(&image, relativePath);
+			image.texture.loadFromFile((folder / relativePath).string().c_str());
+			const auto size = image.texture.getSize();
+			image.setSize(size);
+			image.rect.width = size.x;
+			image.rect.height = size.y;
+			return &image;
+		};
 
 		bg.id = this->backgrounds.size() - 1;
 		bg.size.x = val["width"];
 		bg.size.y = val["height"];
+		bg.daylight = val.value("daylight", false);
+		bg.mansionV2 = val.value("layout", std::string{}) == "mansion-v2";
 		bg.startX = val["spawn"]["x"];
 		bg.startPlatform = val["spawn"]["platform"];
 		if (val.contains("clock")) {
@@ -452,30 +500,9 @@ void LobbyData::_loadBackgrounds()
 
 			clock.center.x = cl["center"]["x"];
 			clock.center.y = cl["center"]["y"];
-			if (!cl["hour"].is_null()) {
-				bg.images.emplace_back();
-				clock.hour = &bg.images.back();
-				clock.hour->texture.loadFromFile((folder / cl["hour"].get<std::string>()).string().c_str());
-				clock.hour->setSize(clock.hour->texture.getSize());
-				clock.hour->rect.width = clock.hour->getSize().x;
-				clock.hour->rect.height = clock.hour->getSize().y;
-			}
-			if (!cl["minute"].is_null()) {
-				bg.images.emplace_back();
-				clock.minute = &bg.images.back();
-				clock.minute->texture.loadFromFile((folder / cl["minute"].get<std::string>()).string().c_str());
-				clock.minute->setSize(clock.minute->texture.getSize());
-				clock.minute->rect.width = clock.minute->getSize().x;
-				clock.minute->rect.height = clock.minute->getSize().y;
-			}
-			if (!cl["second"].is_null()) {
-				bg.images.emplace_back();
-				clock.second = &bg.images.back();
-				clock.second->texture.loadFromFile((folder / cl["second"].get<std::string>()).string().c_str());
-				clock.second->setSize(clock.second->texture.getSize());
-				clock.second->rect.width = clock.second->getSize().x;
-				clock.second->rect.height = clock.second->getSize().y;
-			}
+			if (!cl["hour"].is_null()) clock.hour = loadImage(cl["hour"].get<std::string>());
+			if (!cl["minute"].is_null()) clock.minute = loadImage(cl["minute"].get<std::string>());
+			if (!cl["second"].is_null()) clock.second = loadImage(cl["second"].get<std::string>());
 			bg.clock = clock;
 		}
 		bg.layers.reserve(val["layers"].size());
@@ -484,6 +511,12 @@ void LobbyData::_loadBackgrounds()
 
 			auto &layer = bg.layers.back();
 			std::string img = layer_j;
+			layer.fireworksSky = img == "assets/backgrounds/mansion_hall/back.png" ||
+				img == "assets/backgrounds/mansion_hall_v2/back.png";
+			layer.fireworksSurface = img == "assets/backgrounds/mansion_hall/background.png" ||
+				img == "assets/backgrounds/mansion_hall/foreground.png" ||
+				img == "assets/backgrounds/mansion_hall_v2/background.png";
+            bg.rooftopFireworks=bg.rooftopFireworks || layer.fireworksSky;
 
 			if (img == "system") {
 				layer.image = nullptr;
@@ -495,13 +528,16 @@ void LobbyData::_loadBackgrounds()
 				layer.type = LAYERTYPE_CLOCK;
 				continue;
 			}
-			bg.images.emplace_back();
 			layer.type = LAYERTYPE_IMAGE;
-			layer.image = &bg.images.back();
-			layer.image->texture.loadFromFile((folder / img).string().c_str());
-			layer.image->setSize(layer.image->texture.getSize());
-			layer.image->rect.width = layer.image->getSize().x;
-			layer.image->rect.height = layer.image->getSize().y;
+			layer.image = loadImage(img);
+		}
+		if (bg.mansionV2) {
+			auto &simple = bg.simpleBackground;
+			simple.texture.loadFromFile((folder / "assets/backgrounds/mansion_hall_v2/simple.png").string().c_str());
+			const auto size = simple.texture.getSize();
+			simple.setSize(size);
+			simple.rect.width = size.x;
+			simple.rect.height = size.y;
 		}
 		bg.platforms.reserve(val["platforms"].size());
 		for (auto &platform_j : val["platforms"]) {
@@ -706,10 +742,8 @@ static void extractArcadeAnimation(LobbyData::ArcadeAnimation &animation, const 
 	animation.tilePerLine = animation.sprite.texture.getSize().x / animation.size.x;
 }
 
-void LobbyData::_loadArcades()
+static void loadArcadeData(LobbyData::ArcadeData &arcades, const std::filesystem::path &path)
 {
-	std::filesystem::path folder = profileFolderPath;
-	auto path = folder / "assets/arcades/list.json";
 	std::ifstream stream{path};
 	nlohmann::json j;
 
@@ -718,19 +752,19 @@ void LobbyData::_loadArcades()
 	printf("Loading %s\n", path.string().c_str());
 	stream >> j;
 	stream.close();
-	extractArcadeAnimation(this->arcades.intro, j["intro"]);
-	extractArcadeAnimation(this->arcades.select, j["select"]);
-	extractArcadeAnimation(this->arcades.hostlist, j["hostlist"]);
-	this->arcades.game.reserve(j["games"].size());
+	extractArcadeAnimation(arcades.intro, j["intro"]);
+	extractArcadeAnimation(arcades.select, j["select"]);
+	extractArcadeAnimation(arcades.hostlist, j["hostlist"]);
+	arcades.game.reserve(j["games"].size());
 	for (auto &val : j["games"]) {
-		this->arcades.game.emplace_back();
-		extractArcadeAnimation(this->arcades.game.back(), val);
+		arcades.game.emplace_back();
+		extractArcadeAnimation(arcades.game.back(), val);
 	}
-	this->arcades.skins.reserve(j["arcades"].size());
+	arcades.skins.reserve(j["arcades"].size());
 	for (auto &val : j["arcades"]) {
-		this->arcades.skins.emplace_back();
+		arcades.skins.emplace_back();
 
-		auto &skin = this->arcades.skins.back();
+		auto &skin = arcades.skins.back();
 
 		skin.file = val["file"];
 
@@ -746,6 +780,11 @@ void LobbyData::_loadArcades()
 		skin.sprite.rect.height = skin.sprite.getSize().y;
 
 		skin.overlay.texture.loadFromFile(file.string().c_str());
+		if (file.parent_path().filename() == "v2") {
+			auto plain = file.parent_path() / (file.stem().string() + "_plain.png");
+			if (std::filesystem::is_regular_file(plain))
+				skin.plainTexture.loadFromFile(plain.string().c_str());
+		}
 		skin.overlay.setSize({
 			skin.sprite.getSize().x * 12,
 			skin.sprite.getSize().y * 12
@@ -757,6 +796,55 @@ void LobbyData::_loadArcades()
 		skin.overlay.rect.width = skin.sprite.getSize().x;
 		skin.overlay.rect.height = skin.sprite.getSize().y;
 	}
+}
+
+void LobbyData::_loadArcades()
+{
+	const auto folder = std::filesystem::path(profileFolderPath) / "assets/arcades";
+	loadArcadeData(this->arcades, folder / "list.json");
+	if (std::filesystem::is_regular_file(folder / "v2/list.json"))
+		loadArcadeData(this->mansionArcades, folder / "v2/list.json");
+}
+
+LobbyData::ArcadeData &LobbyData::arcadesFor(uint32_t id)
+{
+	return id == Lobbies::LOBBY_BACKGROUND_MANSION_V2 ? this->mansionArcades : this->arcades;
+}
+
+bool LobbyData::hasBackground(uint32_t id) const
+{
+	if (id >= this->backgrounds.size())
+		return false;
+	const auto &bg = this->backgrounds[id];
+	const bool mansionV2 = id == Lobbies::LOBBY_BACKGROUND_MANSION_V2;
+	if (bg.mansionV2 != mansionV2 || bg.startPlatform < 0 ||
+		static_cast<size_t>(bg.startPlatform) >= bg.platforms.size())
+		return false;
+	for (const auto &image : bg.images)
+		if (!image.texture.hasTexture())
+			return false;
+	for (const auto &elevator : bg.elevators)
+		if (elevator.skin >= this->elevators.size() || !this->elevators[elevator.skin].sprite.texture.hasTexture())
+			return false;
+
+	if (mansionV2) {
+		// The server and all clients must agree which placement indices accept battle requests.
+		if ((bg.arcades.size() != 43 && bg.arcades.size() != 47) || !bg.rooftopFireworks)
+			return false;
+		for (size_t i = 0; i < bg.arcades.size(); ++i)
+			if (!bg.arcades[i].old != Lobbies::mansionV2BattleMachine(static_cast<uint32_t>(i)))
+				return false;
+	}
+	if (bg.arcades.empty())
+		return true;
+	const auto &data = mansionV2 ? this->mansionArcades : this->arcades;
+	const auto animationReady = [](const ArcadeAnimation &animation) {
+		return animation.sprite.texture.hasTexture() && animation.frameCount && animation.frameRate && animation.tilePerLine;
+	};
+	return data.skins.size() >= 2 && animationReady(data.intro) && animationReady(data.select) &&
+		animationReady(data.hostlist) && std::all_of(data.game.begin(), data.game.end(), animationReady) &&
+		data.skins[0].sprite.texture.hasTexture() && data.skins[0].overlay.texture.hasTexture() &&
+		data.skins[1].sprite.texture.hasTexture();
 }
 
 size_t LobbyData::writeMemoryCallback(void *contents, size_t size, size_t nmemb, void *userp) noexcept
@@ -1067,7 +1155,7 @@ void LobbyData::_grantDebugAchievements()
 		}
 }
 
-std::string LobbyData::httpRequest(const std::string &url, const std::string &method, const std::string &data, long timeoutMs, const std::atomic_bool *cancel, const std::string &bearerToken)
+std::string LobbyData::httpRequest(const std::string &url, const std::string &method, const std::string &data, long timeoutMs, bool useIpv4, const std::atomic_bool *cancel, const std::string &bearerToken)
 {
 	if (cancel && !cancel->load()) throw std::runtime_error("HTTP request cancelled");
 	long response_code = 0;
@@ -1104,6 +1192,8 @@ std::string LobbyData::httpRequest(const std::string &url, const std::string &me
 		});
 		curl_easy_setopt(request_handle, CURLOPT_XFERINFODATA, cancel);
 	}
+	if (useIpv4)
+		curl_easy_setopt(request_handle, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 
 	curl_easy_setopt(request_handle, CURLOPT_URL, url.c_str());
 	if (!data.empty())

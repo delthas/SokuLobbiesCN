@@ -9,11 +9,20 @@
 #include <cstdint>
 #include <string>
 
-#define PROTOCOL_VERSION 13
+#define PROTOCOL_VERSION (0x10000 + 19)
 
 namespace Lobbies
 {
 	constexpr int32_t BLOCKLIST_CONTROL_CHANNEL = INT32_MIN + 731;
+	enum LobbyBackground : uint32_t {
+		LOBBY_BACKGROUND_CLASSIC = 0,
+		LOBBY_BACKGROUND_MANSION_V2 = 1,
+	};
+	constexpr bool mansionV2BattleMachine(uint32_t id)
+	{
+		// Indices 4, 41 and 42 are local spectator terminals.
+		return (id < 41 && id != 4) || (id >= 43 && id < 47);
+	}
 #pragma pack(push, 1)
 	enum Opcode : uint8_t {
 		OPCODE_HELLO,
@@ -33,7 +42,10 @@ namespace Lobbies
 		OPCODE_ARCADE_LEAVE,
 		OPCODE_IMPORTANT_MESSAGE,
 		OPCODE_BATTLE_STATUS_UPDATE,
-		OPCODE_INVALID
+		OPCODE_RESERVED_17,
+		OPCODE_RESERVED_18,
+		OPCODE_INVALID,
+		OPCODE_SHORT_MESSAGE
 	};
 
 	enum BattleStatus : uint8_t {
@@ -51,6 +63,8 @@ namespace Lobbies
 		/*  4h */ HOSTPREF_ACCEPT_RELAY,
 		/*  8h */ HOSTPREF_ACCEPT_HOSTLIST = 8,
 		/* 10h */ HOSTPREF_PREFER_RANKED = 0x10,
+		/* 20h */ HOSTPREF_SHORT_MESSAGES = 0x20, // HELLO capability only
+		/* 40h */ HOSTPREF_MANSION_V2 = 0x40, // HELLO capability only
 	};
 
 	struct PlayerCustomization {
@@ -82,16 +96,32 @@ namespace Lobbies
 		uint32_t modVersion = PROTOCOL_VERSION;
 		unsigned char versionString[16];
 		Soku2VersionInfo soku2Info;
-		uint64_t uniqueId;
-		char name[128];
+		uint64_t uniqueId = 0;
+		unsigned char reservedBeforeName[64]{};
+		char name[128] = {0};
 		char password[32] = {0};
 		PlayerCustomization custom;
 		LobbySettings settings;
+		unsigned char reservedAfterPassword[216]{};
 
-		PacketHello(const Soku2VersionInfo &soku2Info, unsigned char versionString[16], const std::string &name, const PlayerCustomization &custom, const LobbySettings &settings);
-		PacketHello(const Soku2VersionInfo &soku2Info, unsigned char versionString[16], const std::string &name, const PlayerCustomization &custom, const LobbySettings &settings, const std::string &pwd);
+		PacketHello(
+			const Soku2VersionInfo &soku2Info,
+			unsigned char versionString[16],
+			const std::string &name,
+			const PlayerCustomization &custom,
+			const LobbySettings &settings
+		);
+		PacketHello(
+			const Soku2VersionInfo &soku2Info,
+			unsigned char versionString[16],
+			const std::string &name,
+			const PlayerCustomization &custom,
+			const LobbySettings &settings,
+			const std::string &pwd
+		);
 		std::string toString() const;
 	};
+
 
 	struct PacketOlleh {
 	private:

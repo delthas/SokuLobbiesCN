@@ -1,10 +1,17 @@
 #include "ClientTransport.hpp"
+#include "ShortLobbyMessage.hpp"
 #include "ClientChatLog.hpp"
 #include "IdleTracking.hpp"
 #include "RatingRequestStatus.hpp"
 #include "RatingsJson.hpp"
+#include "RatingsRelayPolicy.hpp"
+#include "PublicIpLookupState.hpp"
+#include "HostPublicationPolicy.hpp"
 #include "NearbyRatingCards.hpp"
+#include "HostlistScore.hpp"
+#include "SpectatorMatch.hpp"
 #include "Socket.hpp"
+#include "LobbyReachability.hpp"
 #include "HttpResponseBuffer.hpp"
 #include "Utf8Name.hpp"
 #include "nlohmann/json.hpp"
@@ -21,6 +28,24 @@
 #endif
 
 static void require(bool condition, const char *message) { if (!condition) throw std::runtime_error(message); }
+
+static void shortLobbyMessages()
+{
+	using namespace Lobbies;
+	const std::string text = "Test private message";
+	PacketMessage original{-1, 47, text};
+	const auto frame = shortenLobbyMessage(reinterpret_cast<const char *>(&original), sizeof(PacketMessage));
+	require(frame.size() == SHORT_MESSAGE_HEADER_BYTES + text.size() &&
+		frame.front() == OPCODE_SHORT_MESSAGE, "short message wire size incorrect");
+	Packet expanded{};
+	expandLobbyMessage(expanded, frame.data(), shortLobbyMessageTextSize(frame.data()));
+	require(expanded.opcode == OPCODE_MESSAGE && expanded.message.channelId == -1 &&
+		expanded.message.playerId == 47 && expanded.message.message == text,
+		"short message lost its routing fields or text");
+	std::memset(original.message, 'x', sizeof(original.message));
+	require(shortenLobbyMessage(reinterpret_cast<const char *>(&original), sizeof(PacketMessage)).empty(),
+		"maximum-length message must use the legacy format");
+}
 
 static void nearbyRatingCardStacking()
 {
@@ -173,11 +198,27 @@ static void cancellationAndLatestTaskSafety() {
 	stopper.get(); sender.get();
 	require(stopped && joined, "sender cancellation lost its wake notification");
 
+	ClientLatestTaskQueue<int> jobs;
+	jobs.replace(1);
+	auto first = jobs.take();
+	require(first && first->value == 1 && *first->running, "first registration missing");
+	jobs.replace(2);
+	require(!*first->running, "replacement did not cancel active registration");
+	jobs.replace(3);
+	auto latest = jobs.take();
+	require(latest && latest->value == 3 && *latest->running, "obsolete queued registration retained");
+	jobs.cancel();
+	require(!*latest->running, "leaving machine did not cancel active registration");
+	auto waiting = std::async(std::launch::async, [&] { return jobs.take(); });
+	jobs.stop();
+	require(waiting.wait_for(std::chrono::seconds(2)) == std::future_status::ready && !waiting.get(), "registration shutdown did not wake idle worker");
+	jobs.replace(4);
+	require(!jobs.take(), "shutdown accepted a new registration");
 	unsigned cleaned = 0;
 	runClientDisconnectCallbacks([] { throw std::bad_alloc(); }, [&] { ++cleaned; });
 	require(cleaned == 1, "error callback failure skipped disconnect cleanup");
 	runClientDisconnectCallbacks([] {}, [] { throw 42; });
-	std::cout << "PASS sender cancellation and independent disconnect cleanup\n";
+	std::cout << "PASS sender cancellation, latest-only registration and independent disconnect cleanup\n";
 }
 
 static void httpCallbackSafety() {
@@ -374,17 +415,113 @@ static void chatLogFile() {
 
 int main() {
 	try {
-		for (const auto &body : {"", "<html>error</html>", "{\"players\":", "[]", "null"}) {
-			bool caught = false;
-			try { parseRatingsJson(body); } catch (const std::exception &) { caught = true; }
-			require(caught, "malformed rating response did not unwind safely");
+		{
+			unsigned char version[16]{};
+			const Lobbies::PacketHello hello{{}, version, "Player", {}, {}};
+			const auto isZero = [](unsigned char value) { return value == 0; };
+			require(hello.modVersion == (0x10000 + 19), "unexpected CN handshake version");
+			require(std::all_of(std::begin(hello.reservedBeforeName), std::end(hello.reservedBeforeName), isZero) &&
+				std::all_of(std::begin(hello.reservedAfterPassword), std::end(hello.reservedAfterPassword), isZero),
+				"CN hello reserved fields must be zero");
 		}
-		require(parseRatingsJson("{\"players\":[]}")["players"].is_array(), "valid rating response rejected");
+
+		{
+			LobbyProbe probe;
+			auto now = LobbyProbe::Clock::now();
+			for (unsigned attempt=0; attempt<3; ++attempt) {
+				require(probe.due(now), "lobby retry was permanently blocked");
+				probe.begin(now);
+				require(!probe.due(now), "lobby scheduled duplicate concurrent probes");
+				require(!probe.expired(now+std::chrono::seconds(11)), "lobby probe expired too early");
+				require(probe.expired(now+std::chrono::seconds(12)), "silent lobby info server never timed out");
+				probe.finish(false, now);
+				require(probe.hidden == (attempt==2), "temporary lobby failure hidden before threshold");
+				require(!probe.due(now+std::chrono::seconds(19)), "lobby failure retry flooded server");
+				now += std::chrono::seconds(attempt==2 ? 30 : 20);
+			}
+			require(probe.due(now), "hidden lobby stopped being probed");
+			probe.begin(now);
+			require(probe.finish(true, now) && !probe.hidden && probe.failures==0, "recovered lobby did not return");
+			const auto path = std::filesystem::temp_directory_path() /
+				("soku-hidden-lobby-test-" + std::to_string(LobbyProbe::Clock::now().time_since_epoch().count()) + ".txt");
+			{
+				HiddenLobbyStore store(path);
+				store.update("8.8.8.8:6001", true);
+				store.update("8.8.8.8:6003", true);
+				store.update("127.0.0.1:0", true);
+				require(!store.contains("127.0.0.1:0"), "invalid lobby endpoint persisted");
+			}
+			{
+				HiddenLobbyStore restored(path);
+				require(restored.contains("8.8.8.8:6001") && restored.contains("8.8.8.8:6003"), "hidden lobbies lost on reload");
+				restored.update("8.8.8.8:6001", false);
+			}
+			{
+				HiddenLobbyStore restored(path);
+				require(!restored.contains("8.8.8.8:6001") && restored.contains("8.8.8.8:6003"), "recovery removed another lobby on same IP");
+			}
+			std::error_code error;
+			std::filesystem::remove(path, error);
+			std::cout << "PASS lobby failure threshold, quiet retries, recovery and persistent endpoint cache\n";
+		}
+		for (auto state : {RatingRequests::State::Dns, RatingRequests::State::Connect,
+			RatingRequests::State::Timeout, RatingRequests::State::Tls, RatingRequests::State::Transfer})
+			require(ratingsRelayEligible({state}), "network failure did not allow rating relay");
+		for (auto state : {RatingRequests::State::Certificate, RatingRequests::State::CaFile,
+			RatingRequests::State::InvalidResponse, RatingRequests::State::Internal, RatingRequests::State::NoRecord})
+			require(!ratingsRelayEligible({state}), "non-network rating failure retried via relay");
+		require(ratingsRelayEligible({RatingRequests::State::Http, 503}), "upstream outage did not allow relay");
+		require(!ratingsRelayEligible({RatingRequests::State::Http, 429}), "relay bypassed rate limit");
+		require(!ratingsRelayEligible({RatingRequests::State::Http, 403}), "relay bypassed access denial");
+		{
+			PublicIpLookupState state;
+			const auto now = PublicIpLookupState::Clock::now();
+			require(!state.coolingDown(now), "fresh IP lookup was suppressed");
+			state.failed("timeout", now);
+			require(state.coolingDown(now + std::chrono::seconds(29)), "IP failures retried per lobby");
+			require(!state.coolingDown(now + std::chrono::seconds(30)), "IP lookup never retried");
+			require(preferredLobbyAddress("8.8.8.8", "", "127.0.0.1") == "8.8.8.8", "unknown IP blocked normal routing");
+			require(preferredLobbyAddress("8.8.8.8", "1.1.1.1", "127.0.0.1") == "8.8.8.8", "remote lobby was redirected");
+			state.succeeded("8.8.8.8");
+			require(!state.coolingDown(now) && state.failure.empty(), "successful IP lookup retained backoff");
+			require(preferredLobbyAddress("8.8.8.8", state.address, "127.0.0.1") == "127.0.0.1", "late IP result lost local redirect");
+		}
+		require(hostlistManagesKonni("{\"managed_konni\":true}"), "managed publisher acknowledgement ignored");
+		for (const auto &reply : {"{}", "", "<html>error</html>", "{\"managed_konni\":\"true\"}", "{\"managed_konni\":false}"})
+			require(!hostlistManagesKonni(reply), "legacy reply incorrectly treated as managed");
+		for (const auto &text : {"", "<html>upstream error</html>", "{\"players\":", "[]", "null"}) {
+			bool caught = false;
+			try { parseRatingsJson(text); } catch (const std::exception &) { caught = true; }
+			require(caught, "invalid ratings response was not safely rejected");
+		}
+		require(parseRatingsJson("{\"players\":[]}")["players"].is_array(), "valid ratings JSON rejected");
+		bool typeCaught = false;
+		try { parseRatingsJson("{\"players\":42}")["players"].get<std::string>(); }
+		catch (const std::exception &) { typeCaught = true; }
+		require(typeCaught, "JSON type exceptions do not unwind safely");
+        const nlohmann::json match = {{"started", true}, {"spectatable", true},
+            {"host_name", "A"}, {"client_name", "B"}, {"ip", "43.136.23.115:5000"}};
+        auto endpoint = findSpectatorMatch(nlohmann::json::array({match}), "B", "A");
+        require(endpoint && endpoint->second == 5000, "reversed player order failed");
+        require(!findSpectatorMatch(nlohmann::json::array({match}), "A", "C"), "unrelated opponent matched");
+        auto other = match; other["ip"] = "43.136.23.115:5003";
+        require(!findSpectatorMatch(nlohmann::json::array({match, other}), "A", "B"), "ambiguous match guessed");
+        other = match; other["started"] = false;
+        require(!findSpectatorMatch(nlohmann::json::array({other}), "A", "B"), "hosting entry matched");
+        other = match; other["ip"] = "43.136.23.115:0";
+        require(!findSpectatorMatch(nlohmann::json::array({other}), "A", "B"), "invalid relay port accepted");
+		require(hostlistScoreSeparator(nlohmann::json::object()) == L"|", "old hostlist score compatibility broken");
+		require(hostlistScoreSeparator({{"score_available", true}, {"host_score", 1}, {"client_score", 0}}) == L" 1:0 ", "score text incorrect");
+		require(hostlistScoreSeparator({{"score_available", true}, {"host_score", 0}, {"client_score", 0}}) == L" 0:0 ", "known zero score hidden");
+		require(hostlistScoreSeparator({{"score_available", true}, {"host_score", nullptr}, {"client_score", 0}}) == L"|", "unknown score shown as zero");
+		require(hostlistScoreSeparator({{"score_available", "yes"}, {"host_score", 1}, {"client_score", 0}}) == L"|", "invalid score flag accepted");
+		require(hostlistScoreSeparator({{"score_available", true}, {"host_score", -1}, {"client_score", 0}}) == L"|", "negative score accepted");
+		std::cout << "PASS optional spectator scores, zero values and old API fallback\n";
 		require(clientPacketSize(Lobbies::OPCODE_OLLEH) == sizeof(Lobbies::PacketOlleh) &&
 			clientPacketSize(Lobbies::OPCODE_MESSAGE) == sizeof(Lobbies::PacketMessage) && clientPacketSize(255) == 0,
 			"legacy frame sizes changed");
 		nearbyRatingCardStacking(); ratingRequestFailures(); idleReportingClock(); ratingUtf8CrashRegression(); cancellationAndLatestTaskSafety(); httpCallbackSafety(); workerExceptionSafety(); constructionAndMembershipSafety(); callbackAndCleanupSafety();
-		inboxBoundsAndOwnership(); nonblockingConnect(); chatLogFile();
+		inboxBoundsAndOwnership(); nonblockingConnect(); chatLogFile(); shortLobbyMessages();
 		return 0;
 	} catch (const std::exception &error) { std::cerr << "FAIL " << error.what() << '\n'; return 1; }
 }

@@ -13,7 +13,13 @@
 
 namespace Lobbies
 {
-	PacketHello::PacketHello(const Soku2VersionInfo &soku2Info, unsigned char versionString[16], const std::string &name, const PlayerCustomization &custom, const LobbySettings &settings) :
+	PacketHello::PacketHello(
+		const Soku2VersionInfo &soku2Info,
+		unsigned char versionString[16],
+		const std::string &name,
+		const PlayerCustomization &custom,
+		const LobbySettings &settings
+	) :
 		opcode(OPCODE_HELLO),
 		soku2Info(soku2Info),
 		custom(custom),
@@ -40,8 +46,15 @@ namespace Lobbies
 		strncpy(this->name, name.c_str(), sizeof(this->name));
 	}
 
-	PacketHello::PacketHello(const Soku2VersionInfo &soku2Info, unsigned char versionString[16], const std::string &name, const PlayerCustomization &custom, const LobbySettings &settings, const std::string &pwd) :
-		PacketHello(soku2Info, versionString, name, custom, settings)
+		PacketHello::PacketHello(
+			const Soku2VersionInfo &soku2Info,
+			unsigned char versionString[16],
+			const std::string &name,
+			const PlayerCustomization &custom,
+			const LobbySettings &settings,
+			const std::string &pwd
+		) :
+			PacketHello(soku2Info, versionString, name, custom, settings)
 	{
 		strncpy(this->password, pwd.c_str(), sizeof(this->password));
 	}

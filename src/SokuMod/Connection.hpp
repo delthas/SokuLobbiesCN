@@ -21,8 +21,9 @@
 #include <memory>
 #include <condition_variable>
 #include <future>
+#include "SpectatorEndpoint.hpp"
 
-#define PLAYER_H_SPEED 4
+#define PLAYER_H_SPEED 8
 #define PLAYER_V_SPEED 4
 
 class Connection : public std::enable_shared_from_this<Connection> {
@@ -71,6 +72,11 @@ private:
 	uint64_t _gameInfoSession = 0;
 	uint8_t _gameInfoMachine = 0;
 	unsigned short _gameInfoPort = 0;
+	bool _spectatorEndpointSupported = false;
+	std::string _spectatorRequest, _spectatorLookupToken;
+	std::future<SpectatorEndpoint::Report> _spectatorLookup;
+	uint64_t _spectatorLookupSession = 0;
+	uint8_t _spectatorLookupMachine = 0;
 	std::atomic_bool _init{false};
 	std::atomic_bool _spectatingArcade{false};
 	std::atomic_bool _spectatingScene{false};
@@ -101,6 +107,7 @@ private:
 	void _updateIdleReport();
 	void _pumpEvents(std::chrono::steady_clock::time_point deadline);
 	void _finishGameInfo();
+	void _updateSpectatorEndpoint();
 	bool _handlePacket(const Lobbies::Packet &packet, size_t &size);
 	bool _handlePacket(const Lobbies::PacketHello &packet, size_t &size);
 	bool _handlePacket(const Lobbies::PacketOlleh &packet, size_t &size);

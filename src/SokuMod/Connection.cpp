@@ -7,17 +7,39 @@
 #include <mutex>
 std::mutex logMutex;
 #endif
+#include <cstdint>
+#include <cstddef>
 #include <cstring>
+#include <vector>
 #include <array>
+#include <functional>
+#include <cstdio>
+#include <sstream>
+#include <iomanip>
+#include <string>
 #include <algorithm>
 #include <chrono>
-#include <vector>
-#include <functional>
+#include "data.hpp"
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#include <intrin.h>
+#endif
+#include <mbedtls/sha256.h>
 #include <Exceptions.hpp>
 #include "Connection.hpp"
+#include "LobbyNetwork.hpp"
+#include "OpponentChat.hpp"
+#include "ShortLobbyMessage.hpp"
 #include "getPublicIp.hpp"
 #include "ClientPerformance.hpp"
 #include "ipv6map_extern.hpp"
+#include "SokuLib/src/Profile.hpp"
+#include "SokuLib/src/InputManager.hpp"
+#include "SokuLib/src/SokuAddresses.hpp"
 
 #define print(...) do { if (this->_init) printf(__VA_ARGS__); } while(0)
 
@@ -39,19 +61,74 @@ namespace {
 	std::vector<std::weak_ptr<Connection>> clientRegistry;
 }
 
+void Connection::_sendHello()
+{
+	unsigned char version[16];
+	constexpr unsigned char rollNoSWRVersion[16] = {
+		0x6F, 0x53, 0xD5, 0x29,
+		0xFA, 0xC9, 0x60, 0x18,
+		0x85, 0x9C, 0x21, 0xE2,
+		0x71, 0x36, 0x70, 0x9F
+	};
+	Lobbies::Soku2VersionInfo soku2Info{soku2Major, soku2Minor, soku2Letter, soku2Force};
+	// SokuRoll doesn't change the version string for non SWR linked so we replace it with something custom
+	if (memcmp((unsigned char *)0x858B80, SokuLib::Soku110acRollSWRAllChars, 16) == 0 && SokuLib::SWRUnlinked)
+		memcpy(version, rollNoSWRVersion, 16);
+	else if (SokuLib::SWRUnlinked)
+		memcpy(version, (unsigned char *)0x858B90, 16);
+	else
+		memcpy(version, (unsigned char *)0x858B80, 16);
+	// Giuroll doesn't change the version string for non SWR linked either so we mirror the first byte
+	if (
+		memcmp((unsigned char *)0x858B81, SokuLib::Soku110acNoRollSWRAllChars + 1, 15) == 0 &&
+		*(unsigned char *)0x858B80 != *SokuLib::Soku110acNoRollSWRAllChars
+	)
+		version[0] = *(unsigned char *)0x858B80;
+	Lobbies::PacketHello hello{soku2Info, version, this->_initParams.name, this->_initParams.player,
+		this->_initParams.settings, this->_pwd.value_or("")};
+	hello.settings.hostPref = static_cast<Lobbies::HostPreference>(
+		hello.settings.hostPref | Lobbies::HOSTPREF_SHORT_MESSAGES);
+	if (lobbyData && lobbyData->hasBackground(Lobbies::LOBBY_BACKGROUND_MANSION_V2))
+		hello.settings.hostPref = static_cast<Lobbies::HostPreference>(
+			hello.settings.hostPref | Lobbies::HOSTPREF_MANSION_V2);
+	{
+		std::lock_guard<std::mutex> lock(_sessionMutex);
+		_helloSessions.push_back(_session.load());
+	}
+	this->send(&hello, sizeof(hello));
+}
+
 void Connection::_netLoop()
 {
 	std::array<char, sizeof(Lobbies::Packet) * 6> buffer{};
 	size_t buffered = 0;
+	struct UdpSocket {
+		SOCKET fd = INVALID_SOCKET;
+		~UdpSocket() { if (fd != INVALID_SOCKET) closesocket(fd); }
+	} udp;
+	std::string udpToken;
+	uint64_t udpSession = 0;
 	while (_connected) {
 		if (!_hasConnected) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
 		const auto fd = _socket.getSockFd();
 		fd_set reads; FD_ZERO(&reads); FD_SET(fd, &reads);
+		if (udp.fd != INVALID_SOCKET) FD_SET(udp.fd, &reads);
 		timeval timeout{0, 50000};
 		const auto ready = select(static_cast<int>(fd + 1), &reads, nullptr, nullptr, &timeout);
 		if (!_connected) break;
 		if (!ready) continue;
 		if (ready < 0) { _failTransport(getLastSocketError()); break; }
+		if (udp.fd != INVALID_SOCKET && FD_ISSET(udp.fd, &reads)) {
+			char bytes[128];
+			const auto count=::recv(udp.fd,bytes,sizeof(bytes),0);
+			if (count>static_cast<int>(1+LobbyNetwork::TokenSize) && count<=static_cast<int>(LobbyNetwork::DatagramSize) &&
+				udpSession==_session.load() && _init && bytes[0]=='D' &&
+				std::string_view(bytes+1,LobbyNetwork::TokenSize)==udpToken) {
+				bytes[0]='E';
+				::send(udp.fd,bytes,count,0);
+			}
+		}
+		if (!FD_ISSET(fd,&reads)) continue;
 		const auto received = ::recv(fd, buffer.data() + buffered, static_cast<int>(buffer.size() - buffered), 0);
 		if (received < 0) {
 			if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
@@ -61,13 +138,32 @@ void Connection::_netLoop()
 		buffered += received;
 		size_t consumed = 0;
 		while (consumed < buffered && _connected) {
-			const auto opcode = static_cast<uint8_t>(buffer[consumed]);
-			const auto length = clientPacketSize(opcode);
+			auto opcode = static_cast<uint8_t>(buffer[consumed]);
+			const bool shortMessage = opcode == Lobbies::OPCODE_SHORT_MESSAGE;
+			size_t textLength = 0;
+			size_t length;
+			if (shortMessage) {
+				if (buffered - consumed < Lobbies::SHORT_MESSAGE_HEADER_BYTES) break;
+				textLength = Lobbies::shortLobbyMessageTextSize(buffer.data() + consumed);
+				if (textLength > Lobbies::MAX_SHORT_MESSAGE_TEXT) {
+					_failTransport("Protocol error: Invalid short message size");
+					return;
+				}
+				length = Lobbies::SHORT_MESSAGE_HEADER_BYTES + textLength;
+			} else
+				length = clientPacketSize(opcode);
 			if (!length) { _failTransport("Protocol error: Invalid opcode " + std::to_string(opcode)); return; }
 			if (buffered - consumed < length) break;
 			Lobbies::Packet packet{};
-			std::memcpy(&packet, buffer.data() + consumed, length);
+			if (shortMessage)
+				Lobbies::expandLobbyMessage(packet, buffer.data() + consumed, textLength);
+			else
+				std::memcpy(&packet, buffer.data() + consumed, length);
 			consumed += length;
+			if (shortMessage) {
+				opcode = Lobbies::OPCODE_MESSAGE;
+				length = sizeof(Lobbies::PacketMessage);
+			}
 			if (opcode == Lobbies::OPCODE_PONG) {
 				// Lobby-list metadata has no UI callbacks and must remain live while hidden.
 				auto size = length; _handlePacket(packet.pong, size); continue;
@@ -85,6 +181,40 @@ void Connection::_netLoop()
 			// It terminates the transport, so retain its reason across lobby epochs.
 			if (opcode == Lobbies::OPCODE_KICKED) session = _session.load();
 			if (!session || session != _session.load()) continue;
+			// Echo measurement probes before the frame-budgeted UI inbox.
+			if (opcode == Lobbies::OPCODE_MESSAGE && _init &&
+				packet.message.playerId == 0 && packet.message.channelId == LobbyNetwork::Channel) {
+				const std::string_view text(packet.message.message,
+					strnlen(packet.message.message, sizeof(packet.message.message)));
+				if (text.size()==1+LobbyNetwork::TokenSize && text.front()=='U' &&
+					text.find_first_not_of("0123456789abcdef",1)==text.npos) {
+					if (udp.fd==INVALID_SOCKET) {
+						udp.fd=::socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+						if (udp.fd!=INVALID_SOCKET) {
+							u_long nonblocking=1;
+							const auto peer=_socket.getRemote();
+							if (ioctlsocket(udp.fd,FIONBIO,&nonblocking)!=0 ||
+								::connect(udp.fd,reinterpret_cast<const sockaddr *>(&peer),sizeof(peer))!=0) {
+								closesocket(udp.fd);
+								udp.fd=INVALID_SOCKET;
+							}
+						}
+					}
+					if (udp.fd!=INVALID_SOCKET) {
+						udpSession=session;
+						udpToken=text.substr(1);
+						const auto registration="R"+udpToken;
+						::send(udp.fd,registration.data(),static_cast<int>(registration.size()),0);
+					}
+					continue;
+				}
+				if (text.size() > 1 && text.size() <= 24 && text.front() == 'P' &&
+					text.find_first_not_of("0123456789", 1) == text.npos) {
+					Lobbies::PacketMessage pong{0, 0, LobbyNetwork::Pong + std::string(text.substr(1))};
+					send(&pong, sizeof(pong));
+					continue;
+				}
+			}
 			// Never shed server errors, private messages or blacklist control replies.
 			const bool chat = opcode == Lobbies::OPCODE_MESSAGE && packet.message.playerId != 0 && packet.message.channelId >= 0;
 			if (!_inbox.push(&packet, length, session, chat, _connected)) return;
@@ -107,6 +237,7 @@ Connection::~Connection()
 	_stopTransport();
 	ClientConstructionGuard cleanup([this]() noexcept {
 		runClientCleanup("IP lookup join", [&] { if (_ipLookup.valid()) _ipLookup.wait(); });
+		runClientCleanup("spectator lookup join", [&] { if (_spectatorLookup.valid()) _spectatorLookup.wait(); });
 		runClientCleanup("connect thread join", [&] { if (_connectThread.joinable()) _connectThread.join(); });
 		runClientCleanup("receive thread join", [&] { if (_netThread.joinable()) _netThread.join(); });
 		runClientCleanup("send thread join", [&] { if (_sendThread.joinable()) _sendThread.join(); });
@@ -181,7 +312,9 @@ void Connection::send(const void *packet, size_t size)
 		const auto &message = *static_cast<const Lobbies::PacketMessage *>(packet);
 		const std::string_view text(message.message, strnlen(message.message, sizeof(message.message)));
 		// Internal synchronization must never keep an otherwise idle player alive.
-		if (_init && !IdleTracking::isControl(text) && text.substr(0, 8) != "/__block") {
+		if (_init && !IdleTracking::isControl(text) && !SpectatorEndpoint::control(text) && text.substr(0, 8) != "/__block" &&
+			text != LobbyNetwork::Capability && text.substr(0, 11) != LobbyNetwork::Pong &&
+			text != OpponentChat::Capability && text != LobbyNetwork::UdpCapability) {
 			std::lock_guard<std::mutex> lock(_idleMutex);
 			_idleClock.active(IdleTracking::Clock::now());
 		}
@@ -299,6 +432,7 @@ void Connection::_pumpEvents(std::chrono::steady_clock::time_point deadline)
 		if (_receivedKick) { _inbox.clear(); break; }
 	}
 	_finishGameInfo();
+	_updateSpectatorEndpoint();
 	if (!_connected && _inbox.empty() && !_disconnectNotified) {
 		_disconnectNotified = true; _init = false; _helloPending = false;
 		std::lock_guard<std::mutex> lock(functionMutex);
@@ -457,6 +591,10 @@ bool Connection::_handlePacket(const Lobbies::PacketOlleh &packet, size_t &size)
 		return false;
 	}
 	size -= sizeof(packet);
+	if (!lobbyData || !lobbyData->hasBackground(packet.bg))
+		return this->error(chineseLanguage ?
+			"大厅背景素材缺失或版本不符，请同时更新客户端和素材。" :
+			"Lobby background assets are missing or incompatible. Update the client and assets together."), false;
 
 	Player player = this->_initParams;
 
@@ -466,12 +604,21 @@ bool Connection::_handlePacket(const Lobbies::PacketOlleh &packet, size_t &size)
 	this->_me = &this->_players[packet.id];
 	this->_init = true;
 	this->_helloPending = false;
+	_spectatorEndpointSupported = false;
+	_spectatorRequest.clear();
+	_spectatorLookupToken.clear();
 	this->_spectatingArcade = false; // Machine membership belongs to the new lobby session.
 	{ std::lock_guard<std::mutex> lock(_idleMutex); _idleClock.reset(IdleTracking::Clock::now()); }
 	Lobbies::PacketMessage idleCapability{0, 0, "/__idlecap"};
 	send(&idleCapability, sizeof(idleCapability));
+	Lobbies::PacketMessage spectatorCapability{0, 0, "/__speccap"};
+	send(&spectatorCapability, sizeof(spectatorCapability));
+	Lobbies::PacketMessage opponentCapability{0,0,std::string(OpponentChat::Capability)};
+	send(&opponentCapability,sizeof(opponentCapability));
 	if (this->onConnect)
 		this->onConnect(packet);
+	Lobbies::PacketMessage fireworksCapability{0,0,"/__fwcap"};
+	send(&fireworksCapability,sizeof(fireworksCapability));
 	return true;
 }
 
@@ -702,6 +849,7 @@ bool Connection::_handlePacket(const Lobbies::PacketArcadeLeave &packet, size_t 
 	if (this->_me && packet.id == this->_me->id) {
 		this->_spectatingArcade = false;
 		_gameInfoPending = false;
+		_spectatorRequest.clear();
 	}
 	auto player = this->_players.find(packet.id);
 	if (player == this->_players.end())
@@ -728,6 +876,22 @@ bool Connection::_handlePacket(const Lobbies::PacketMessage &packet, size_t &siz
 	size -= sizeof(packet);
 	const std::string text(packet.message, strnlen(packet.message, sizeof(packet.message)));
 	if (_init && packet.playerId == 0) {
+		if (packet.channelId == LobbyNetwork::Channel && text=="NET1") {
+			Lobbies::PacketMessage capability{0,0,LobbyNetwork::UdpCapability};
+			send(&capability,sizeof(capability));
+			return true;
+		}
+		if (packet.channelId == Lobbies::BLOCKLIST_CONTROL_CHANNEL && text == "SPECCAP1") {
+			_spectatorEndpointSupported = true;
+			return true;
+		}
+		if (packet.channelId == Lobbies::BLOCKLIST_CONTROL_CHANNEL && text.compare(0, 9, "SPECREQ1 ") == 0) {
+			const auto token = text.substr(9);
+			if (_spectatorEndpointSupported && !token.empty() && token.size() <= 48 &&
+				token.find_first_not_of("0123456789-") == std::string::npos && token != _spectatorLookupToken)
+				_spectatorRequest = token;
+			return true;
+		}
 		if (packet.channelId == Lobbies::BLOCKLIST_CONTROL_CHANNEL && text == "IDLECAP1") {
 			std::lock_guard<std::mutex> lock(_idleMutex);
 			_idleClock.supported = true;
@@ -736,7 +900,7 @@ bool Connection::_handlePacket(const Lobbies::PacketMessage &packet, size_t &siz
 		}
 		// Older servers reject the one-time capability query. Hide only its
 		// specific unknown-command response, not ordinary errors or player text.
-		if (text.find("__idlecap") != std::string::npos &&
+		if ((text.find("__idlecap") != std::string::npos || text.find("__speccap") != std::string::npos || text.find("__netudp") != std::string::npos) &&
 			(text.find("Unknown command") != std::string::npos || text.find("未知指令") != std::string::npos))
 			return true;
 	}
@@ -786,56 +950,15 @@ bool Connection::_handlePacket(const Lobbies::PacketBattleStatusUpdate &packet, 
 
 void Connection::connect()
 {
-	if (this->_init || !_connected || _helloPending.exchange(true)) return;
-	_helloRequested = true;
-}
-
-void Connection::_sendHello()
-{
-	if (this->_init)
+	if (this->_init || !_connected || _helloPending.exchange(true))
 		return;
-
-	unsigned char version[16];
-	constexpr unsigned char rollNoSWRVersion[16] = {
-		0x6F, 0x53, 0xD5, 0x29,
-		0xFA, 0xC9, 0x60, 0x18,
-		0x85, 0x9C, 0x21, 0xE2,
-		0x71, 0x36, 0x70, 0x9F
-	};
-	Lobbies::Soku2VersionInfo soku2Info{soku2Major, soku2Minor, soku2Letter, soku2Force};
-
-	// SokuRoll doesn't change the version string for non SWR linked so we replace it with something custom
-	if (memcmp((unsigned char *)0x858B80, SokuLib::Soku110acRollSWRAllChars, 16) == 0 && SokuLib::SWRUnlinked)
-		memcpy(version, rollNoSWRVersion, 16);
-	else if (SokuLib::SWRUnlinked)
-		memcpy(version, (unsigned char *)0x858B90, 16);
-	else
-		memcpy(version, (unsigned char *)0x858B80, 16);
-	// Giuroll doesn't change the version string for non SWR linked either so we mirror the first byte
-	if (
-		memcmp((unsigned char *)0x858B81, SokuLib::Soku110acNoRollSWRAllChars + 1, 15) == 0 &&
-		*(unsigned char *)0x858B80 != *SokuLib::Soku110acNoRollSWRAllChars
-	)
-		version[0] = *(unsigned char *)0x858B80;
-	{
-		std::lock_guard<std::mutex> lock(_sessionMutex);
-		_helloSessions.push_back(_session.load());
-	}
-
-	if (this->_pwd) {
-		Lobbies::PacketHello hello{soku2Info, version, this->_initParams.name, this->_initParams.player, this->_initParams.settings, *this->_pwd};
-
-		this->send(&hello, sizeof(hello));
-	} else {
-		Lobbies::PacketHello hello{soku2Info, version, this->_initParams.name, this->_initParams.player, this->_initParams.settings};
-
-		this->send(&hello, sizeof(hello));
-	}
+	_helloRequested = true;
 }
 
 void Connection::disconnect()
 {
 	_gameInfoPending = false;
+	_spectatorRequest.clear();
 	if (!this->_init && !_helloPending)
 		return;
 
@@ -1015,4 +1138,52 @@ void Connection::_finishGameInfo()
 	} catch (...) {
 		if (publish) error("Failed to get public IP: Unknown IP lookup error");
 	}
+}
+
+void Connection::_updateSpectatorEndpoint()
+{
+	if (_spectatorLookup.valid()) {
+		if (_spectatorLookup.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+		try {
+			const auto report = _spectatorLookup.get();
+			if (_connected && _init && _me && _spectatorEndpointSupported && !_spectatingArcade &&
+				_spectatorLookupSession == _session.load() && _spectatorLookupMachine == _me->machineId &&
+				_spectatorLookupToken == _spectatorRequest && _me->battleStatus == Lobbies::BATTLE_STATUS_PLAYING) {
+				const auto text = "/__specip " + _spectatorLookupToken + (report.allowed ? " 1 " : " 0 ") +
+					(report.port ? report.ipv4 : "-") + " " + std::to_string(report.port) + " " +
+					(report.port6 ? report.ipv6 : "-") + " " + std::to_string(report.port6);
+				Lobbies::PacketMessage packet{0, 0, text}; send(&packet, sizeof(packet));
+				_spectatorRequest.clear();
+			}
+		} catch (const std::exception &e) { printf("Spectator endpoint lookup failed: %s\n", e.what()); }
+	}
+	if (!_connected || !_init || !_me || !_spectatorEndpointSupported || _spectatingArcade ||
+		_spectatorRequest.empty() || _spectatorLookupToken == _spectatorRequest ||
+		_me->battleStatus != Lobbies::BATTLE_STATUS_PLAYING) return;
+	_spectatorLookupToken = _spectatorRequest;
+	_spectatorLookupSession = _session.load(); _spectatorLookupMachine = _me->machineId;
+	const bool allowed = allowSpectators;
+	const auto localPort = hostPort;
+	try {
+		_spectatorLookup = std::async(std::launch::async, [this, allowed, localPort] {
+			SpectatorEndpoint::Report report; report.present = true; report.allowed = allowed;
+			if (!allowed) return report;
+			// Optional reporting must never invoke onHostRequest/setupHost or
+			// turn an IP lookup failure into a gameplay error. IPv6 is independent.
+			report.ipv6 = getMyIpv6();
+			if (SpectatorEndpoint::ipv6(report.ipv6)) report.port6 = localPort;
+			else report.ipv6.clear();
+			try {
+				auto address = getMyIp(&_ipLookupAlive);
+				auto port = static_cast<unsigned>(localPort);
+				const auto colon = address.find(':');
+				if (colon != std::string::npos) {
+					if (!SpectatorEndpoint::number(address.substr(colon + 1), port, 65535) || !port) return report;
+					address.resize(colon);
+				}
+				if (SpectatorEndpoint::ipv4(address)) { report.ipv4 = address; report.port = static_cast<uint16_t>(port); }
+			} catch (const std::exception &e) { printf("Optional spectator IPv4 unavailable: %s\n", e.what()); }
+			return report;
+		});
+	} catch (const std::exception &e) { printf("Spectator endpoint worker unavailable: %s\n", e.what()); }
 }

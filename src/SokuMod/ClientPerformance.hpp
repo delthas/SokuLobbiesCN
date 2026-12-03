@@ -10,7 +10,7 @@ enum class Stage { UpdateHook, OriginalUpdate, EndScene, LobbyUpdate, LobbyRende
 	SwapPresent, PresentEx, Reset, ResetEx, DeviceSample, Count };
 enum class Gauge { Players, ChatMessages, ChatFragments, NameTextures, TextBubbles, EmoteBubbles,
 	RatingCards, PendingNames, PendingBubbles, PendingRemovals, InboxFrames, InboxBytes,
-	SendBytes, Connections, RatingPending, RatingCache, PendingNameQueue, PendingBubbleQueue, RatingTextures,
+	SendBytes, Connections, RatingPending, RatingCache, PendingNameQueue, PendingBubbleQueue, RatingTextures, RetiredHostlists,
 	PresentHook, DeviceState, SoftwareVP, DeviceFlags, ViewportWidth, ViewportHeight, TextD3D9Ex,
 	SwapPresentHook, ResetHook, PresentExHook, ResetExHook, DeviceEpoch, SwapEpoch,
 	SwapEffect, BackBuffers, PresentationInterval, Windowed, Count };

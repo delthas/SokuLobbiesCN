@@ -136,6 +136,24 @@ bool saveString(const wchar_t *key, const wchar_t *value)
 	return IniConfig::writeLobbyString(profilePath, key, value);
 }
 
+void installCustomBackgroundGuide(const std::filesystem::path &folder)
+{
+	const auto path = folder / "CustomBackgroundGuide.md";
+	if (std::filesystem::exists(path)) return;
+
+	static constexpr wchar_t resourceName[] = L"CUSTOM_BACKGROUND_GUIDE";
+	HMODULE module = nullptr;
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		resourceName, &module)) return;
+	const auto resource = FindResourceW(module, resourceName, MAKEINTRESOURCEW(10)); // RT_RCDATA
+	if (!resource) return;
+	const auto bytes = static_cast<const char *>(LockResource(LoadResource(module, resource)));
+	const auto size = SizeofResource(module, resource);
+	if (!bytes || !size) return;
+	std::ofstream guide(path, std::ios::binary);
+	guide.write(bytes, size);
+}
+
 std::wstring localizedOptionName(const std::string &name)
 {
 	if (!chineseLanguage)
@@ -144,7 +162,9 @@ std::wstring localizedOptionName(const std::string &name)
 		{"Language", L"\u8BED\u8A00"}, {"Chat Popup Mode", L"\u804A\u5929\u5F39\u51FA\u6A21\u5F0F"}, {"Text Bubbles", L"\u804A\u5929\u6C14\u6CE1"},
 		{"Max Chat Messages", L"\u6700\u5927\u804A\u5929\u8BB0\u5F55"}, {"Chat Key", L"\u804A\u5929\u6846\u6309\u952E"}, {"Opponent Chat Color", L"\u5BF9\u624B\u804A\u5929\u989C\u8272"},
 		{"Host IP", L"\u5BF9\u6218 IP"}, {"Chat Logs", L"\u804A\u5929\u65E5\u5FD7"}, {"Reset Config", L"\u91CD\u7F6E\u914D\u7F6E"}, {"Quick Messages", L"\u5FEB\u6377\u5BF9\u8BDD"},
-		{"Rating Settings", L"\u7B49\u7EA7\u5206\u8BBE\u7F6E"},
+		{"Rating Settings", L"\u7B49\u7EA7\u5206\u8BBE\u7F6E"}, {"Allow Spectators", L"\u5141\u8BB8\u89C2\u6218"},
+		{"Lobby Background", L"大厅背景"}, {"Custom Background Files", L"自定义背景文件"},
+		{"Default Wide View", L"\u9ED8\u8BA4\u5E7F\u89C6\u89D2"},
 		{"Battle Chat Hold", L"\u5BF9\u5C40\u804A\u5929\u957F\u6309"},
 		{"Own Chat Color", L"\u81EA\u5DF1\u804A\u5929\u989C\u8272"}
 	};
@@ -161,6 +181,8 @@ std::wstring localizedChoice(const std::string &label)
 		{"Off", L"\u5173\u95ED"}, {"On", L"\u5F00\u542F"}, {"Soft Blue", L"\u67D4\u548C\u84DD"}, {"Gold", L"\u91D1\u8272"}, {"Soft Pink", L"\u67D4\u548C\u7C89"},
 		{"Soft Green", L"\u67D4\u548C\u7EFF"}, {"Orange", L"\u6A59\u8272"}, {"Purple", L"\u7D2B\u8272"}, {"White", L"\u767D\u8272"}, {"Auto", L"\u81EA\u52A8"},
 		{"Open Folder", L"\u6253\u5F00\u6587\u4EF6\u5939"}, {"Restore Defaults", L"\u6062\u590D\u9ED8\u8BA4\u914D\u7F6E"}, {"Edit 1-9", L"\u7F16\u8F91 1-9"},
+		{"Default", L"默认"}, {"Simple", L"简洁"}, {"Custom 1", L"自定义 1"}, {"Custom 2", L"自定义 2"},
+		{"Custom 3", L"自定义 3"}, {"Custom 4", L"自定义 4"},
 		{"Settings", L"\u8BBE\u7F6E"}, {"Automatic", L"\u81EA\u52A8"}, {"Manual (F8)", L"\u624B\u52A8 (F8)"}, {"Off", L"\u5173\u95ED"},
 		{"Above", L"\u5934\u4E0A"}, {"Center", L"\u8EAB\u4E0A"}, {"Right", L"\u53F3\u4FA7"}, {"Open Mapping", L"\u7F16\u8F91\u8D26\u53F7\u6620\u5C04"}, {"Refresh Now", L"\u7ACB\u5373\u5237\u65B0"},
 		{"Enter", L"\u56DE\u8F66"}, {"Space", L"\u7A7A\u683C"}, {"Instant", L"\u76F4\u63A5\u6253\u5F00"}, {"Bright Green", L"\u4EAE\u7EFF"}
@@ -183,8 +205,8 @@ void createLocalizedSprite(SokuLib::DrawUtils::Sprite &sprite, const std::wstrin
 	auto &font = lobbyData->getFont(fontSize);
 	const auto originalOffsetX = font.description.offsetX;
 	const auto originalShadow = font.description.shadow;
-	const unsigned leftPadding = chineseLanguage ? 0 : 2;
 	const bool sharp = shouldUseSharpText(text);
+	const unsigned leftPadding = chineseLanguage ? 0 : 2;
 
 	font.description.offsetX = originalOffsetX + leftPadding;
 	if (!sharp)
@@ -397,6 +419,79 @@ OptionsMenu::OptionsMenu(LobbyMenu *parent) :
 		}
 	});
 	this->_addOption({
+		"Allow Spectators",
+		{{"Off", 0}, {"On", 1}},
+		[] { return allowSpectators ? 1u : 0u; },
+		[](unsigned value) {
+			if (!saveUnsigned(L"AllowSpectators", value != 0))
+				return false;
+			allowSpectators = value != 0;
+			return true;
+		}
+	});
+	this->_addOption({
+		"Default Wide View",
+		{{"Off", 0}, {"On", 1}},
+		[] { return defaultWideView ? 1u : 0u; },
+		[](unsigned value) {
+			if (!saveUnsigned(L"DefaultWideView", value != 0))
+				return false;
+			defaultWideView = value != 0;
+			return true;
+		}
+	});
+	this->_addOption({
+		"Lobby Background",
+		{{"Default", 0}, {"Simple", SimpleLobbyBackground}, {"Custom 1", FirstCustomLobbyBackground},
+			{"Custom 2", FirstCustomLobbyBackground + 1}, {"Custom 3", FirstCustomLobbyBackground + 2},
+			{"Custom 4", FirstCustomLobbyBackground + 3}},
+		[] { return lobbyBackgroundMode; },
+		[](unsigned value) {
+			if (!saveUnsigned(L"LobbyBackgroundMode", value))
+				return false;
+			lobbyBackgroundMode = value;
+			if (lobbyData)
+				for (auto &bg : lobbyData->backgrounds) {
+					bg.customImages.clear();
+					bg.loadedBackgroundMode.reset();
+				}
+			return true;
+		}
+	});
+	this->_addOption({
+		"Custom Background Files",
+		{{"Open Folder", 0}},
+		[] { return 0u; },
+		[](unsigned) { return true; },
+		{},
+		[this] {
+			const SokuLib::Color errorColor{0xFF, 0x80, 0x80, 0xFF};
+			if (lobbyBackgroundMode < FirstCustomLobbyBackground) {
+				this->_showStatus(chineseLanguage ? L"请先选择一个自定义背景。" : L"Select a custom background first.", errorColor);
+				playSound(0x29);
+				return;
+			}
+			try {
+				const auto folder = LobbyData::customBackgroundFolder(lobbyBackgroundMode);
+				std::filesystem::create_directories(folder / "assets/backgrounds");
+				if (lobbyData)
+					for (const auto &bg : lobbyData->backgrounds)
+						for (const auto &entry : bg.imagePaths)
+							std::filesystem::create_directories(folder / entry.second.parent_path());
+				installCustomBackgroundGuide(folder);
+				const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(SokuLib::window, L"open", folder.c_str(),
+					nullptr, nullptr, SW_SHOWNORMAL));
+				if (result > 32) {
+					playSound(0x28);
+					return;
+				}
+			} catch (const std::filesystem::filesystem_error &) {
+			}
+			this->_showStatus(chineseLanguage ? L"无法打开背景文件夹。" : L"Could not open the background folder.", errorColor);
+			playSound(0x29);
+		}
+	});
+	this->_addOption({
 		"Chat Logs",
 		{{"Open Folder", 0}},
 		[] { return 0u; },
@@ -484,10 +579,12 @@ OptionsMenu::OptionsMenu(LobbyMenu *parent) :
 			if (name == "Chat Key") return 5;
 			if (name == "Battle Chat Hold") return 5;
 			if (name == "Host IP") return 6;
-			if (name == "Language") return 7;
-			if (name == "Max Chat Messages") return 8;
-			if (name == "Chat Logs") return 9;
-			if (name == "Reset Config") return 10;
+			if (name == "Allow Spectators" || name == "Default Wide View" || name == "Lobby Background" ||
+				name == "Custom Background Files") return 7;
+			if (name == "Language") return 8;
+			if (name == "Max Chat Messages") return 9;
+			if (name == "Chat Logs") return 10;
+			if (name == "Reset Config") return 11;
 			return 100;
 		};
 		return rank(left.name) < rank(right.name);
@@ -571,6 +668,11 @@ void OptionsMenu::_updateChatKeyCapture()
 				this->_showStatus(chineseLanguage ? L"\u5DF2\u53D6\u6D88\u4FEE\u6539\u804A\u5929\u952E\u3002" : L"Chat key change cancelled.", SokuLib::Color{0xD0, 0xD0, 0xD0, 0xFF});
 				playSound(0x29);
 				return;
+			}
+			if (key == VK_F1) {
+				playSound(0x29);
+				this->_chatKeyCaptureArmed = false;
+				continue;
 			}
 			if (!saveUnsigned(L"ChatKey", key)) {
 				this->_capturingChatKey = false;
@@ -665,14 +767,14 @@ void OptionsMenu::_openMessageEditor(unsigned index)
 	openWideInputDialog(title.c_str(), quickMessages[index], 512);
 }
 
-void OptionsMenu::_updateMessageEditor()
+void OptionsMenu::_updateMessageEditor(bool back, bool accept)
 {
-	if (SokuLib::checkKeyOneshot(DIK_ESCAPE, 0, 0, 0) || SokuLib::inputMgrs.input.b == 1) {
+	if (back) {
 		this->_editingMessages = false;
 		playSound(0x29);
 		return;
 	}
-	if (SokuLib::inputMgrs.input.a == 1 || SokuLib::checkKeyOneshot(DIK_RETURN, 0, 0, 0)) {
+	if (accept) {
 		this->_openMessageEditor(this->_messageCursor);
 		return;
 	}
@@ -734,7 +836,7 @@ void OptionsMenu::_refreshRatingSettings()
 		this->_ratingDescription[i].texture.destroy();
 		if (lines[i].empty()) continue;
 		createLocalizedSprite(this->_ratingDescription[i], lines[i], 12, {518, 22});
-		this->_ratingDescription[i].setPosition({62, 318 + static_cast<int>(i) * 20});
+		this->_ratingDescription[i].setPosition({62, 318 + static_cast<int>(i) * 18});
 	}
 	std::vector<std::wstring> names;
 	std::vector<std::wstring> values;
@@ -756,9 +858,9 @@ void OptionsMenu::_refreshRatingSettings()
 	}
 }
 
-void OptionsMenu::_updateRatingSettings()
+void OptionsMenu::_updateRatingSettings(bool back, bool accept)
 {
-	if (SokuLib::checkKeyOneshot(DIK_ESCAPE, 0, 0, 0) || SokuLib::inputMgrs.input.b == 1) {
+	if (back) {
 		this->_editingRatings = false;
 		playSound(0x29);
 		return;
@@ -775,7 +877,7 @@ void OptionsMenu::_updateRatingSettings()
 	}
 	const int horizontal = SokuLib::inputMgrs.input.horizontalAxis;
 	const bool changed = std::abs(horizontal) == 1 || (std::abs(horizontal) > 36 && std::abs(horizontal) % 6 == 0) ||
-		SokuLib::inputMgrs.input.a == 1 || SokuLib::checkKeyOneshot(DIK_RETURN, 0, 0, 0);
+		accept;
 	if (!changed)
 		return;
 	int direction = horizontal < 0 ? -1 : 1;
@@ -865,7 +967,42 @@ void OptionsMenu::_()
 	*(int *)0x882a94 = 0x16;
 }
 
+bool OptionsMenu::hasActiveInput() const
+{
+	return inputBoxShown || this->_capturingChatKey;
+}
+
+void OptionsMenu::refreshFromConfig()
+{
+	for (auto &option : this->_options) {
+		const auto value = option.get();
+		auto choice = std::find_if(option.choices.begin(), option.choices.end(),
+			[value](const Choice &entry) { return entry.value == value; });
+		if (choice != option.choices.end()) {
+			const auto index = static_cast<unsigned>(choice - option.choices.begin());
+			if (index != option.index) {
+				option.index = index;
+				this->_refreshValue(option);
+			}
+		}
+	}
+	if (this->_editingRatings)
+		this->_refreshRatingSettings();
+}
+
 int OptionsMenu::onProcess()
+{
+	return this->_process(
+		SokuLib::checkKeyOneshot(DIK_ESCAPE, 0, 0, 0) || SokuLib::inputMgrs.input.b == 1,
+		SokuLib::inputMgrs.input.a == 1 || SokuLib::checkKeyOneshot(DIK_RETURN, 0, 0, 0));
+}
+
+int OptionsMenu::processInLobby(bool back, bool accept)
+{
+	return this->_process(back, accept);
+}
+
+int OptionsMenu::_process(bool back, bool accept)
 {
 	if (this->_statusTimer)
 		this->_statusTimer--;
@@ -873,30 +1010,31 @@ int OptionsMenu::onProcess()
 		this->_updateChatKeyCapture();
 		return true;
 	}
+	const bool hadInputBox = inputBoxShown;
 	inputBoxUpdate();
-	if (inputBoxShown) {
-		if (SokuLib::inputMgrs.input.b == 1) {
+	if (hadInputBox) {
+		if (inputBoxShown && SokuLib::inputMgrs.input.b == 1) {
 			closeInputDialog();
 			playSound(0x29);
 		}
 		return true;
 	}
 	if (this->_editingMessages) {
-		this->_updateMessageEditor();
+		this->_updateMessageEditor(back, accept);
 		return true;
 	}
 	if (this->_editingRatings) {
-		this->_updateRatingSettings();
+		this->_updateRatingSettings(back, accept);
 		return true;
 	}
-	if (SokuLib::checkKeyOneshot(DIK_ESCAPE, 0, 0, 0) || SokuLib::inputMgrs.input.b == 1) {
+	if (back) {
 		playSound(0x29);
 		return false;
 	}
 	if (this->_options.empty())
 		return true;
 	auto &option = this->_options[this->_cursor];
-	if (SokuLib::inputMgrs.input.a == 1 || SokuLib::checkKeyOneshot(DIK_RETURN, 0, 0, 0)) {
+	if (accept) {
 		if (option.confirm)
 			option.confirm();
 		else
@@ -933,15 +1071,16 @@ int OptionsMenu::onRender()
 	}
 	this->_background.draw();
 	this->_title.draw();
+	constexpr int rowHeight = 16;
 	for (unsigned i = 0; i < this->_options.size(); i++) {
 		auto &option = this->_options[i];
-		int y = 106 + static_cast<int>(i) * 22;
+		int y = 106 + static_cast<int>(i) * rowHeight;
 		option.labelSprite.setPosition({64, y});
 		option.valueSprite.setPosition({560 - static_cast<int>(option.valueSprite.getSize().x), y});
 		option.labelSprite.draw();
 		option.valueSprite.draw();
 	}
-	displayTranslucentCursor({50, 102 + static_cast<int>(this->_cursor) * 22}, {526, 22});
+	displayTranslucentCursor({50, 104 + static_cast<int>(this->_cursor) * rowHeight}, {526, rowHeight});
 	if (this->_statusTimer)
 		this->_status.draw();
 	else

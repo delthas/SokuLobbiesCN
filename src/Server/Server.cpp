@@ -10,6 +10,8 @@ extern std::mutex logMutex;
 #include <cstring>
 #include <fstream>
 #include <cstdlib>
+#include <algorithm>
+#include <limits>
 #include <random>
 #include <nlohmann/json.hpp>
 #ifdef _WIN32
@@ -17,7 +19,11 @@ extern std::mutex logMutex;
 #endif
 #include <future>
 #include "Server.hpp"
+#include "LobbyNetwork.hpp"
+#include "ShortLobbyMessage.hpp"
+#include "OpponentChat.hpp"
 #include "Utils.hpp"
+#include "AsyncLog.hpp"
 
 #ifdef _DEBUG
 #define DEBUG_COLOR 0x404040
@@ -120,23 +126,33 @@ const char * const versionNamesFull[] = { "SokuRoll", "Vanilla", "GiuRoll", "Giu
 
 Server::Server()
 {
+#ifdef _DEBUG
+	(void)serverDebugLog();
+#endif
+	(void)serverLog(); // Create the sink/worker before starting receive callbacks.
 	std::random_device random;
 	this->_spectatorInstance = (static_cast<uint64_t>(random()) << 32) | random();
 	std::ifstream stream{"slurs.txt"};
 	std::string line;
 
-	if (!stream)
-		return;
+	if (stream) {
+		while (std::getline(stream, line))
+			this->_bannedWords.push_back(line);
+	}
 
-	while (std::getline(stream, line))
-		this->_bannedWords.push_back(line);
+	_refreshAnnouncement();
 }
 
 Server::~Server()
 {
 	this->_opened = false;
+	_shutdownConnections("Server closed");
+#ifdef __linux__
+	_network->stop();
+#endif
 	if (this->_mainServerThread.joinable())
 		this->_mainServerThread.join();
+	_state->stop();
 }
 
 static std::future<std::string> readLine()
@@ -156,106 +172,143 @@ static std::future<std::string> readLine()
 	return future;
 }
 
-void Server::run(unsigned short port, unsigned maxPlayers, const std::string &name, const char *password)
+
+void Server::run(unsigned short port, unsigned maxPlayers, const std::string &name, const char *password,
+	Lobbies::LobbyBackground background)
 {
 #ifndef _DEBUG
 	try {
 #endif
-		auto socket = std::make_unique<sf::TcpSocket>();
+		std::unique_ptr<sf::TcpSocket> socket = std::make_unique<ServerTcpSocket>();
 		auto future = readLine();
 
-		this->_password = password;
-		this->_port = port;
-		this->_infos.maxPlayers = maxPlayers;
-		this->_infos.currentPlayers = 0;
-		this->_infos.name = name;
+		_state->invoke([&] {
+			this->_password = password;
+			this->_port = port;
+			this->_background = background;
+			this->_infos.maxPlayers = maxPlayers;
+			this->_infos.currentPlayers = 0;
+			this->_infos.name = name;
+		});
 	#ifndef _LOBBYNOLOG
 		logMutex.lock();
-		std::cout << "Listening on port " << port << std::endl;
+		logLine() << "Listening on port " << port << std::endl;
 		logMutex.unlock();
 	#endif
 		if (this->_listener.listen(port) != sf::Socket::Done)
 			return;
 		this->_listener.setBlocking(false);
+		_networkUdpBound = _networkUdp.bind(port) == sf::Socket::Done;
+		_networkUdp.setBlocking(false);
 		this->_registerToMainServer();
 		while (this->_opened) {
 			if (sf::Socket::Done == this->_listener.accept(*socket)) {
 				auto addr = socket->getRemoteAddress();
 
-				this->_connectionsMutex.lock();
 			#ifndef _LOBBYNOLOG
 				logMutex.lock();
-				std::cout << "New connection from " << addr.toString() << ":" << socket->getRemotePort() << std::endl;
+				logLine() << "New connection from " << addr.toString() << ":" << socket->getRemotePort() << std::endl;
 				logMutex.unlock();
 			#endif
-				this->_connections.emplace_back(new Connection(socket, this->_password));
-				this->_prepareConnectionHandlers(*this->_connections.back());
-				this->_connectionsMutex.unlock();
-				socket = std::make_unique<sf::TcpSocket>();
+				auto connection = std::make_shared<Connection>(socket, this->_password);
+				_state->invoke([&] {
+					this->_connections.push_back(connection);
+					this->_prepareConnectionHandlers(*connection);
+				});
+				socket = std::make_unique<ServerTcpSocket>();
 			} else
-				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				std::this_thread::sleep_for(std::chrono::milliseconds(_networkUdpBound ? 5 : 100));
 
-			this->_connectionsMutex.lock();
-			for (auto &c : this->_connections) {
-				if (!c->isConnected() && c->getActiveMachine()) {
-					this->_machinesMutex.lock();
-
-						auto arcade = *c->getActiveMachine();
-						auto &m = this->_machines[arcade];
-						auto it = std::find(m.begin(), m.end(), &*c);
-
-						if (it != m.end()) {
-							if (it - m.begin() < 2)
-								this->_spectatorHosts.erase(arcade);
-							m.erase(it);
-						}
-						this->_machinesMutex.unlock();
-				}
-			}
-			this->_connections.erase(std::remove_if(this->_connections.begin(), this->_connections.end(), [](std::shared_ptr<Connection> c) {
-				return !c->isConnected();
-			}), this->_connections.end());
-			this->_connectionsMutex.unlock();
+			// The owner finishes membership cleanup before transports publish disconnected.
+			_state->invoke([&] {
+				this->_connections.erase(std::remove_if(this->_connections.begin(), this->_connections.end(),
+					[](const std::shared_ptr<Connection> &c) { return !c->isConnected(); }), this->_connections.end());
+				this->_checkInactivePlayers();
+				this->_updateNetworkQuality();
+			});
 			if (std::chrono::steady_clock::now() - this->_lastSpectatorPublish >= std::chrono::seconds(3)) {
 				this->_lastSpectatorPublish = std::chrono::steady_clock::now();
+				_refreshAnnouncement();
 				this->_publishSpectatorSnapshot();
 			}
-			if (future.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready) {
-				this->_processCommands(nullptr, future.get());
+			if (future.wait_for(std::chrono::milliseconds(_networkUdpBound ? 0 : 100)) == std::future_status::ready) {
+				const auto command = future.get();
+				_state->invoke([&] { this->_processCommands(nullptr, command); });
 				future = readLine();
 			}
 		}
 #ifndef _DEBUG
 	} catch (std::exception &e) {
 		this->_listener.close();
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			c->kick("Internal server error: " + std::string(e.what()));
-		this->_connectionsMutex.unlock();
+		this->_shutdownConnections("Internal server error: " + std::string(e.what()));
 	#ifndef _LOBBYNOLOG
 		logMutex.lock();
-		std::cerr << "Fatal error " << e.what() << std::endl;
+		logLine(AsyncLog::Priority::Critical) << "Fatal error " << e.what() << std::endl;
 		logMutex.unlock();
 	#endif
 		throw;
 	}
 #endif
 	this->_listener.close();
-	this->_connectionsMutex.lock();
-	for (auto &c : this->_connections) {
-		c->onDisconnect = [](const std::string &){};
-		c->kick("Server closed");
-	}
-	this->_connectionsMutex.unlock();
+	this->_shutdownConnections("Server closed");
 #ifndef _LOBBYNOLOG
 	logMutex.lock();
-	std::cout << "Server closed" << std::endl;
+	logLine() << "Server closed" << std::endl;
 	logMutex.unlock();
 #endif
 }
 
+void Server::_shutdownConnections(const std::string &reason)
+{
+	// Join transports only outside the state owner: their cleanup is queued there.
+	auto connections = _state->invoke([&] {
+		auto result = _connections;
+		for (auto &c : result) c->kick(reason);
+		return result;
+	});
+	for (auto &c : connections) c->waitForClose();
+	_state->invoke([&] { _machines.clear(); _connections.clear(); _recentOpponents.clear(); _infos.currentPlayers = 0; });
+}
+
+std::vector<std::shared_ptr<Connection>> Server::_recipients(uint32_t exceptId, const Connection *except)
+{
+	_state->requireOwner();
+	std::vector<std::shared_ptr<Connection>> result;
+
+	for (const auto &c : this->_connections)
+		if (c->isInit() && !c->isClosing() && c->getId() != exceptId && c.get() != except) result.push_back(c);
+	return result;
+}
+
+void Server::_broadcast(const void *packet, size_t size, OutboundQueue::Traffic traffic, uint64_t key,
+	uint32_t exceptId, const Connection *except)
+{
+	const auto payload = OutboundQueue::copy(packet, size);
+	// The owner publishes HELLO and later events in one FIFO order.
+	_state->requireOwner();
+
+	const auto recipients = this->_recipients(exceptId, except);
+	for (const auto &c : recipients) c->sendShared(payload, traffic, key);
+}
+
+bool Server::_broadcastChat(Connection &source, const Lobbies::PacketMessage &packet)
+{
+	_state->requireOwner();
+	const auto payload = OutboundQueue::copy(&packet, sizeof(packet));
+
+	const auto recipients = this->_recipients();
+	if (!this->_fanoutBudget.admit(source._fanoutSource, payload->size() * recipients.size())) {
+		if (source.noteFanoutDrop())
+			sendSystemMessageTo(&source, "大厅消息繁忙，本条消息未广播，请稍候再试。\nLobby chat is busy. This message was not broadcast; please try again later.", 0xFFFF00);
+		return false;
+	}
+	for (const auto &c : recipients) c->sendShared(payload, OutboundQueue::Traffic::Chat);
+	return true;
+}
+
 void Server::_prepareConnectionHandlers(Connection &connection)
 {
+	_state->requireOwner();
 	bool ok = false;
 	unsigned id = 1;
 
@@ -269,66 +322,84 @@ void Server::_prepareConnectionHandlers(Connection &connection)
 	}
 
 	connection.onPing = [this](){
+		_state->requireOwner();
 		return this->_infos;
 	};
 	connection.onMove = [this, id](uint8_t dir, bool changed){
+		_state->requireOwner();
 		if (!changed)
 			return;
 
 		Lobbies::PacketMove move{id, dir};
 
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			if (c->getId() != id && c->isInit())
-				c->send(&move, sizeof(move));
-		this->_connectionsMutex.unlock();
+		this->_broadcast(&move, sizeof(move), OutboundQueue::Traffic::Control, 0, id);
 	};
-	connection.onPosition = [this, id](uint32_t x, uint32_t y, uint8_t dir, Lobbies::BattleStatus status, bool changed){
+	connection.onPosition = [this, &connection, id](uint32_t x, uint32_t y, uint8_t dir, Lobbies::BattleStatus status, bool changed){
+		_state->requireOwner();
+		this->_updateAutoKickBattleStatus(connection, status);
 		if (!changed)
 			return;
 
 		Lobbies::PacketPosition pos{id, x, y, dir, status};
 
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			if (c->getId() != id && c->isInit())
-				c->send(&pos, sizeof(pos));
-		this->_connectionsMutex.unlock();
+		const auto delivery = connection.getBattleStatus() == status ? OutboundQueue::Traffic::Position : OutboundQueue::Traffic::Control;
+		this->_broadcast(&pos, sizeof(pos), delivery, id, id);
 	};
-	connection.onBattleStatus = [this, id](Lobbies::BattleStatus status){
+	connection.onBattleStatus = [this, &connection, id](Lobbies::BattleStatus status){
+		_state->requireOwner();
+		this->_updateAutoKickBattleStatus(connection, status);
 		Lobbies::PacketBattleStatusUpdate btlStatus{id, status};
 
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			if (c->getId() != id && c->isInit())
-				c->send(&btlStatus, sizeof(btlStatus));
-		this->_connectionsMutex.unlock();
+		this->_broadcast(&btlStatus, sizeof(btlStatus), OutboundQueue::Traffic::Control, 0, id);
 	};
 	connection.onDisconnect = [this, &connection](const std::string &reason){
-		if (!connection.isInit())
-			return;
+		_state->requireOwner();
+		if (connection.isClosing()) _recentOpponents.erase(connection.token());
+
+		{
+			if (!connection.consumeLobbyMembership()) return;
+		}
+		{
+			this->_leaveArcade(connection, true);
+		}
+		connection._resetLobbyActivity();
 
 		Lobbies::PacketMessage msg{0xFFFF00, 0, connection.getName() + reason};
 		Lobbies::PacketPlayerLeave leave{connection.getId()};
 
-		std::cout << connection.getName() << reason << std::endl;
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			if (c->isInit()) {
-				c->send(&msg, sizeof(msg));
-				if (&*c != &connection)
-					c->send(&leave, sizeof(leave));
-			}
-		this->_infos.currentPlayers--;
-		this->_connectionsMutex.unlock();
-		if (connection.getBattleStatus()) {
-			this->_machinesMutex.lock();
-			this->_leaveArcade(connection);
-			this->_machinesMutex.unlock();
+		logLine(AsyncLog::Priority::Critical) << escapeLogField(connection.getName()) << escapeLogField(reason) << std::endl;
+		const auto message = OutboundQueue::copy(&msg, sizeof(msg));
+		const auto departure = OutboundQueue::copy(&leave, sizeof(leave));
+
+		const auto recipients = this->_recipients();
+		{
+			if (this->_infos.currentPlayers) this->_infos.currentPlayers--;
 		}
+		for (const auto &c : recipients) { c->sendShared(message); c->sendShared(departure); }
 	};
 	connection.onJoin = [this, &connection, id](const Lobbies::PacketHello &packet, std::string ip, std::string &name){
-		if (this->_infos.maxPlayers == this->_infos.currentPlayers) {
+		_state->requireOwner();
+		connection.spectatorEndpointCapable = false;
+		connection.fireworksCapable=false;
+		connection.networkCapable=false;
+		connection.networkGradeDirty=false;
+		connection.opponentChatCapable=false;
+		connection.networkProbeSent={};
+		connection.networkNextProbe={};
+		connection.networkNonce.clear();
+		connection.networkQuality={};
+		connection.networkUdpToken.clear();
+		connection.networkUdpPort=0;
+		connection.networkProbeUdp=false;
+		connection.networkUdpMisses=0;
+		connection.networkUdpRetry={};
+		connection.networkDisplayGrade={};
+		if (this->_background == Lobbies::LOBBY_BACKGROUND_MANSION_V2 &&
+			!(packet.settings.hostPref & Lobbies::HOSTPREF_MANSION_V2)) {
+			connection.kick("This lobby requires the updated SokuLobbies client and mansion assets.");
+			return false;
+		}
+		if (this->_infos.currentPlayers >= this->_infos.maxPlayers) {
 			connection.kick("Server is full");
 			return false;
 		}
@@ -339,7 +410,7 @@ void Server::_prepareConnectionHandlers(Connection &connection)
 		//bool foundVersion = false;
 
 		if (it != this->_banList.end()) {
-			std::cout << connection.getName() << " (" << connection.getIp() << ") tried to join but is banned (" << it->profileName << " " << it->ip << " " << it->reason << ")." << std::endl;
+			logLine() << connection.getName() << " (" << connection.getIp() << ") tried to join but is banned (" << it->profileName << " " << it->ip << " " << it->reason << ")." << std::endl;
 			connection.kick("You are banned from this server: " + std::string(it->reason, strnlen(it->reason, sizeof(it->reason))));
 			return false;
 		}
@@ -361,20 +432,27 @@ void Server::_prepareConnectionHandlers(Connection &connection)
 			name = "?? " + name;*/
 
 		Lobbies::PacketOlleh res{this->_infos.name, name, id};
+		res.bg = this->_background;
 		Lobbies::PacketPlayerJoin join{id, name, packet.custom};
-		Lobbies::PacketMessage msgPacket{0xFFFF00, 0, connection.getName() + " has joined the lobby."};
+		std::string joinAnnouncement = connection.getName() + " has joined the lobby.";
+		Lobbies::PacketMessage announcePacket{0xFFFF00, 0, joinAnnouncement};
+		Lobbies::PacketMessage infoPacket{0xFFFF00, 0, _infoContent};
 
-		std::cout << connection.getName() << " has joined the lobby." << std::endl;
+		const auto joined = OutboundQueue::copy(&join, sizeof(join));
+		const auto announced = OutboundQueue::copy(&announcePacket, sizeof(announcePacket));
 		connection.send(&res, sizeof(res));
-		connection.send(&msgPacket, sizeof(msgPacket));
-		this->_connectionsMutex.lock();
+		// send only the info content to the joining player
+		connection.send(&infoPacket, sizeof(infoPacket));
+		// also send the short join announcement to the joining player
+		connection.send(&announcePacket, sizeof(announcePacket));
+
 		for (auto &c : this->_connections)
 			if (c->isInit()) {
 				Lobbies::PacketPlayerJoin join2{c->getId(), c->getName(), c->getPlayer()};
 				Lobbies::PacketPosition pos{c->getId(), c->getPos().x, c->getPos().y, c->getDir(), c->getBattleStatus()};
-
-				c->send(&join, sizeof(join));
-				c->send(&msgPacket, sizeof(msgPacket));
+			c->sendShared(joined);
+			// broadcast only the short join announcement to everyone
+			c->sendShared(announced);
 				connection.send(&join2, sizeof(join2));
 				connection.send(&pos, sizeof(pos));
 				if (c->getActiveMachine()) {
@@ -384,16 +462,77 @@ void Server::_prepareConnectionHandlers(Connection &connection)
 				}
 			}
 		this->_infos.currentPlayers++;
-		this->_connectionsMutex.unlock();
+		connection._init.store(true);
+		serverLog().push(escapeLogField(name) + " " + connection.getIp().toString() +
+			" has joined the lobby.", AsyncLog::Priority::Critical);
+
 		return true;
 	};
 	connection.onMessage = [this, &connection, id](uint8_t channel, const std::string &msg){
+		_state->requireOwner();
+		if (!connection.isInit() || connection.isClosing()) return;
+		if (msg==OpponentChat::Capability) {
+			connection.opponentChatCapable=true;
+			return;
+		}
+		if (msg==LobbyNetwork::UdpCapability) {
+			if (connection.networkUdpToken.empty() && _networkUdpBound) {
+				std::random_device random;
+				static constexpr char hex[]="0123456789abcdef";
+				connection.networkUdpToken.resize(LobbyNetwork::TokenSize);
+				for (auto &ch:connection.networkUdpToken) ch=hex[random() & 15];
+			}
+			return;
+		}
+		if (msg==LobbyNetwork::Capability) {
+			if (connection.networkCapable) return;
+			connection.networkCapable=true;
+			Lobbies::PacketMessage ack{LobbyNetwork::Channel,0,"NET1"};
+			connection.send(&ack,sizeof(ack));
+			_publishNetworkGrades(_recipients(), true, &connection);
+			return;
+		}
+		if (msg.compare(0,11,LobbyNetwork::Pong)==0) {
+			if (connection.networkProbeUdp || connection.networkNonce.empty() || msg.size()!=11+connection.networkNonce.size() ||
+				msg.compare(11,std::string::npos,connection.networkNonce)!=0)
+				return;
+			const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now()-connection.networkProbeSent).count();
+			connection.networkNonce.clear();
+			connection.networkQuality.add(static_cast<unsigned>((std::min)(elapsed,int64_t{3000})));
+			return;
+		}
+		// Reject before command parsing, logging, activity locks or O(players)
+		// broadcast work. Private messages share the public-chat allowance.
+		const auto admission = connection.admitMessage(msg);
+		if (!admission.allowed) {
+			if (admission.disconnect) {
+				connection.kick(admission.kind == MessageAdmission::Kind::BlockSync ?
+					"Blacklist synchronization flood limit exceeded. Please reconnect later." :
+					"Message flood limit exceeded. Please reconnect later.");
+			} else if (admission.notify) {
+				sendSystemMessageTo(&connection, "发送过快，本条消息或指令未处理，请稍候再试。\nRate limit: this message or command was not processed. Please wait and try again.", 0xFFFF00);
+				logLine() << "[message-rate-limit] id=" << id << " kind=" << MessageAdmission::name(admission.kind) << std::endl;
+			}
+			return;
+		}
+		if(msg=="/__fwcap") {
+            if(!connection.fireworksCapable) {
+                connection.fireworksCapable=true;
+                Lobbies::PacketMessage state{FireworksControl::Channel,0,_fireworksState.encode()};
+                connection.send(&state,sizeof(state));
+            }
+            return;
+        }
+		if (!IdleTracking::isControl(msg) && !SpectatorEndpoint::control(msg)) {
+			connection.markActive("message");
+		}
 		if (!msg.empty() && msg.front() == '/') {
-			if (msg.compare(0, strlen("/__block"), "/__block") != 0 && msg != "/report" && msg.compare(0, strlen("/report "), "/report ") != 0)
-				std::cout << "<" << connection.getName() << ">: " << msg << std::endl;
+			if (!IdleTracking::isControl(msg) && !SpectatorEndpoint::control(msg) && msg.compare(0, strlen("/__block"), "/__block") != 0 && msg != "/report" && msg.compare(0, strlen("/report "), "/report ") != 0)
+				logLine() << "<" << escapeLogField(connection.getName()) << ">: " << escapeLogField(msg) << std::endl;
 			return this->_processCommands(&connection, msg);
 		}
-		std::cout << "<" << connection.getName() << ">: " << msg << std::endl;
+		logLine() << "<" << escapeLogField(connection.getName()) << ">: " << escapeLogField(msg) << std::endl;
 
 		auto realMessage = "[" + connection.getName() + "]: " + msg;
 		Lobbies::PacketMessage msgPacket{channel, id, realMessage};
@@ -403,68 +542,112 @@ void Server::_prepareConnectionHandlers(Connection &connection)
 
 			if (pos == std::string::npos)
 				continue;
-			if (pos != 0 && isalpha(msg[pos - 1]))
+			if (pos != 0 && isalpha(static_cast<unsigned char>(msg[pos - 1])))
 				continue;
-			if (pos != msg.size() - word.size() && isalpha(msg[pos + word.size()]))
+			if (pos != msg.size() - word.size() && isalpha(static_cast<unsigned char>(msg[pos + word.size()])))
 				continue;
-			std::cout << "Message from " << connection.getName() << " has been shadow banned (" << msg.substr(pos, pos + word.size()) << ")" << std::endl;
+			logLine() << "Message from " << escapeLogField(connection.getName()) << " has been shadow banned (" << escapeLogField(msg.substr(pos, word.size())) << ")" << std::endl;
 			connection.send(&msgPacket, sizeof(msgPacket));
 			return;
 		}
 
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			if (c->isInit())
-				c->send(&msgPacket, sizeof(msgPacket));
-		this->_connectionsMutex.unlock();
+		this->_broadcastChat(connection, msgPacket);
 	};
 	connection.onSettingsUpdate = [this, id](const Lobbies::PacketSettingsUpdate &settings){
+		_state->requireOwner();
 		Lobbies::PacketSettingsUpdate packet{id, settings.custom, {}};
 
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			if (c->isInit())
-				c->send(&packet, sizeof(packet));
-		this->_connectionsMutex.unlock();
+		this->_broadcast(&packet, sizeof(packet));
 	};
 	connection.onGameStart = [&connection, this](const Connection::Room &room){
+		_state->requireOwner();
 		if (!connection.getActiveMachine())
 			return;
 
 		Lobbies::PacketGameStart packet{room.ip, room.port, room.ipv6, room.port6, false};
 
-		this->_machinesMutex.lock();
-		auto &machine = this->_machines[*connection.getActiveMachine()];
-		if (machine.size() >= 2 && (machine[0] == &connection || machine[1] == &connection)) {
-			auto arcade = *connection.getActiveMachine();
-			this->_spectatorHosts[arcade] = &connection;
-			this->_spectatorGenerations[arcade] = this->_nextSpectatorGeneration++;
+		auto machineIt = this->_machines.find(*connection.getActiveMachine());
+
+		if (machineIt == this->_machines.end()) {
+			return;
+		}
+		auto &machine = machineIt->second;
+		if (machine.players[0] != &connection && machine.players[1] != &connection) {
+			return;
+		}
+		machine.gameInProgress = true;
+		machine.host = &connection;
+		machine.matchGeneration = this->_nextMatchGeneration++;
+		machine.spectatorEndpoints = {};
+		if (!this->_nextMatchGeneration)
+			this->_nextMatchGeneration = 1;
+		if (machine.players[0] && machine.players[1]) {
 			auto now = std::chrono::steady_clock::now();
 			auto expiry = now + std::chrono::minutes(30);
-			std::lock_guard<std::mutex> recentLock(this->_recentOpponentsMutex);
-			this->_recentOpponents[machine[0]->getId()] = {
-				machine[1]->getName(), machine[1]->getIp().toString(), expiry
+
+			for (auto it = this->_recentOpponents.begin(); it != this->_recentOpponents.end();)
+				if (now >= it->second.expiresAt)
+					it = this->_recentOpponents.erase(it);
+				else
+					++it;
+			this->_recentOpponents[machine.players[0]->token()] = {
+				machine.players[1]->getName(), machine.players[1]->getIp().toString(), expiry
 			};
-			this->_recentOpponents[machine[1]->getId()] = {
-				machine[0]->getName(), machine[0]->getIp().toString(), expiry
+			this->_recentOpponents[machine.players[1]->token()] = {
+				machine.players[0]->getName(), machine.players[0]->getIp().toString(), expiry
 			};
+			// Send only to the two battle seats, before GAME_START on the guest.
+			// A spectator's claimed battle status is irrelevant.
+			for (unsigned seat = 0; seat < 2; ++seat) {
+				auto player = machine.players[seat].lock();
+				auto opponent = machine.players[1 - seat].lock();
+				if (!player || !opponent || !player->opponentChatCapable)
+					continue;
+				Lobbies::PacketMessage notice{OpponentChat::Channel, 0,
+					OpponentChat::encode(opponent->getId(), opponent->getName())};
+				player->send(&notice, sizeof(notice));
+			}
+		}
+		packet.spectator = false;
+		const auto playerStart = OutboundQueue::copy(&packet, sizeof(packet));
+		for (auto player : machine.players) {
+			if (!player)
+				continue;
+			player->setBattleSeatAutoKickExempt(true, "game-start-seat-repair");
+			player->startAutoKickMatch(machine.matchGeneration);
+			if (player != &connection)
+				player->sendShared(playerStart);
+			else
+				player->setPlaying(false);
+		}
+		packet.spectator = true;
+		_requestSpectatorEndpoints(machine);
+		const auto spectatorStart = OutboundQueue::copy(&packet, sizeof(packet));
+		for (auto spectator : machine.spectators) {
+			if (!spectator) continue;
+			spectator->setBattleSeatAutoKickExempt(false, "spectator-game-start");
+			spectator->clearAutoKickMatch("spectator-game-start", false);
+			spectator->sendShared(spectatorStart);
 		}
 
-		for (size_t i = 0; i < machine.size(); i++)
-			if (machine[i] != &connection) {
-				packet.spectator = i >= 2;
-				machine[i]->send(&packet, sizeof(packet));
-			} else
-				connection.setPlaying(i >= 2);
-		this->_machinesMutex.unlock();
 	};
 	connection.onGameRequest = [&connection, this](uint32_t aid){
+		_state->requireOwner();
+		if (this->_background == Lobbies::LOBBY_BACKGROUND_MANSION_V2 && !Lobbies::mansionV2BattleMachine(aid)) {
+			sendSystemMessageTo(&connection, "This arcade machine is not available in this lobby.", 0xFF0000);
+			Lobbies::PacketArcadeLeave leave{connection.getId()};
+			connection.send(&leave, sizeof(leave));
+			return false;
+		}
 		return this->_onPlayerJoinArcade(connection, aid, true);
 	};
 	connection.onArcadeLeave = [&connection, this](){
-		this->_machinesMutex.lock();
+		_state->requireOwner();
 		if (!connection.getActiveMachine()) {
-			this->_machinesMutex.unlock();
+			connection.clearAutoKickMatch("explicit-arcade-leave", connection.getAutoKickSnapshot().matchGeneration != 0);
+			connection.setBattleSeatAutoKickExempt(false, "explicit-arcade-leave");
+			connection.setNotPlaying();
+
 			return;
 		}
 
@@ -473,23 +656,22 @@ void Server::_prepareConnectionHandlers(Connection &connection)
 		Lobbies::PacketMessage msgPacket{0x00FFFF, 0, "You left arcade " + std::to_string(machine) + "."};
 		connection.send(&msgPacket, sizeof(msgPacket));
 		this->_leaveArcade(connection);
-		connection.setNotPlaying();
-		this->_machinesMutex.unlock();
 
 		Lobbies::PacketArcadeLeave leave{connection.getId()};
 
-		this->_connectionsMutex.lock();
-		for (auto &c : this->_connections)
-			if (c->getId() != connection.getId() && c->isInit())
-				c->send(&leave, sizeof(leave));
-		this->_connectionsMutex.unlock();
+		this->_broadcast(&leave, sizeof(leave), OutboundQueue::Traffic::Control, 0, connection.getId());
 	};
 	connection.setId(id);
+	connection.bindState(_state);
+#ifdef __linux__
+	connection.bindNetwork(_network);
+#endif
 	connection.startThread();
 }
 
 std::string Server::_sanitizeName(const std::string &name, const Connection *con)
 {
+	_state->requireOwner();
 	unsigned nb = 0;
 	std::string result = name;
 
@@ -498,22 +680,23 @@ std::string Server::_sanitizeName(const std::string &name, const Connection *con
 		nb++;
 	}
 loop:
-	this->_connectionsMutex.lock();
+
 	for (auto &c : this->_connections)
-		if (&*c != con && c->getName() == result) {
+		if (&*c != con && c->isConnected() && c->isInit() && !c->isClosing() && c->getName() == result) {
 			result = name + std::to_string(nb);
 			nb++;
-			this->_connectionsMutex.unlock();
+
 			goto loop;
 		}
-	this->_connectionsMutex.unlock();
+
 	return result;
 }
 
-bool Server::_startRoom(std::vector<Connection *> &machine, Connection &client)
+bool Server::_startRoom(MachineState &machine, Connection &joiningPlayer)
 {
-	auto p1settings = machine[0]->getSettings().hostPref & Lobbies::HOSTPREF_HOST_PREF_MASK;
-	auto p2settings = client.getSettings().hostPref & Lobbies::HOSTPREF_HOST_PREF_MASK;
+	_state->requireOwner();
+	auto p1settings = machine.players[0]->getSettings().hostPref & Lobbies::HOSTPREF_HOST_PREF_MASK;
+	auto p2settings = machine.players[1]->getSettings().hostPref & Lobbies::HOSTPREF_HOST_PREF_MASK;
 	Lobbies::PacketGameRequest packet{0};
 
 	if (p1settings == p2settings && p1settings == Lobbies::HOSTPREF_CLIENT_ONLY) {
@@ -523,46 +706,84 @@ bool Server::_startRoom(std::vector<Connection *> &machine, Connection &client)
 			"Either change your settings to 'No preference' or 'Host only' if you can host."
 			"Otherwise, try to join someone that can host games."
 		};
-		Lobbies::PacketArcadeLeave leave{machine[1]->getId()};
+		Lobbies::PacketArcadeLeave leave{joiningPlayer.getId()};
 
-		machine[0]->send(&msg, sizeof(msg));
-		client.send(&msg, sizeof(msg));
-		client.send(&leave, sizeof(leave));
-		machine.pop_back();
+		machine.players[0]->send(&msg, sizeof(msg));
+		machine.players[1]->send(&msg, sizeof(msg));
+		joiningPlayer.send(&leave, sizeof(leave));
 		return false;
 	}
 	if (p1settings == p2settings && p1settings == Lobbies::HOSTPREF_HOST_ONLY) {
 		Lobbies::PacketImportantMessage msg{
 			"Error: Cannot start the game because both you and your opponent have their hosting preference set to 'Host only'."
 		};
-		Lobbies::PacketArcadeLeave leave{client.getId()};
+		Lobbies::PacketArcadeLeave leave{joiningPlayer.getId()};
 
-		machine[0]->send(&msg, sizeof(msg));
-		client.send(&msg, sizeof(msg));
-		client.send(&leave, sizeof(leave));
-		machine.pop_back();
+		machine.players[0]->send(&msg, sizeof(msg));
+		machine.players[1]->send(&msg, sizeof(msg));
+		joiningPlayer.send(&leave, sizeof(leave));
 		return false;
 	}
-	machine.push_back(&client);
 	if (p1settings >= Lobbies::HOSTPREF_NO_PREF) {
-		machine[p2settings == Lobbies::HOSTPREF_HOST_ONLY]->send(&packet, sizeof(packet));
+		machine.players[p2settings == Lobbies::HOSTPREF_HOST_ONLY]->send(&packet, sizeof(packet));
 		return true;
 	}
 	if (p2settings >= Lobbies::HOSTPREF_NO_PREF) {
-		machine[p1settings == Lobbies::HOSTPREF_CLIENT_ONLY]->send(&packet, sizeof(packet));
+		machine.players[p1settings == Lobbies::HOSTPREF_CLIENT_ONLY]->send(&packet, sizeof(packet));
 		return true;
 	}
-	machine[p1settings != Lobbies::HOSTPREF_HOST_ONLY]->send(&packet, sizeof(packet));
+	machine.players[p1settings != Lobbies::HOSTPREF_HOST_ONLY]->send(&packet, sizeof(packet));
 	return true;
 }
 
 void Server::_processCommands(Connection *author, const std::string &msg)
 {
+	_state->requireOwner();
 	if (msg.empty())
 		return;
 
 	try {
 		auto parsed = this->_parseCommand(msg.front() == '/' ? msg.substr(1) : msg);
+		if (parsed.empty()) return;
+		if (author && parsed[0] == "__speccap" && parsed.size() == 1) {
+			author->spectatorEndpointCapable = true;
+			Lobbies::PacketMessage response{Lobbies::BLOCKLIST_CONTROL_CHANNEL, 0, "SPECCAP1"};
+			author->send(&response, sizeof(response));
+			for (auto &[id, machine] : _machines)
+				if (machine.gameInProgress && (machine.players[0] == author || machine.players[1] == author))
+					_requestSpectatorEndpoints(machine);
+			return;
+		}
+		if (author && parsed[0] == "__specip") {
+			SpectatorEndpoint::Report report;
+			if (!author->spectatorEndpointCapable || !SpectatorEndpoint::parse(parsed, report)) return;
+			for (auto &[id, machine] : _machines) {
+				if (!machine.gameInProgress || !machine.host) continue;
+				const auto token = std::to_string(_spectatorInstance) + "-" + std::to_string(machine.matchGeneration);
+				if (parsed[1] != token) continue;
+				for (size_t seat = 0; seat < 2; ++seat)
+					if (machine.players[seat] == author) {
+						// One endpoint set per player/match. A later privacy opt-out
+						// is accepted, but rotating reports cannot trigger new probes.
+						const auto &previous = machine.spectatorEndpoints[seat];
+						if (previous.present && (!previous.allowed || report.allowed)) return;
+						machine.spectatorEndpoints[seat] = std::move(report);
+						return;
+					}
+			}
+			return;
+		}
+		if (author && parsed[0] == "__idlecap" && parsed.size() == 1) {
+			Lobbies::PacketMessage response{Lobbies::BLOCKLIST_CONTROL_CHANNEL, 0, "IDLECAP1"};
+			return author->send(&response, sizeof(response));
+		}
+		if (author && parsed[0] == "__idle") {
+			uint64_t seconds = 0;
+			if (parsed.size() == 3 && IdleTracking::parseSeconds(parsed[1], seconds) &&
+				(parsed[2] == "0" || parsed[2] == "1") && (parsed[2] == "0" || seconds == 0))
+				author->reportClientIdle(seconds, parsed[2] == "1");
+			return;
+		}
 		if (author && !parsed.empty() && parsed.front().compare(0, 7, "__block") == 0) {
 			this->_processBlocklistControl(*author, parsed);
 			return;
@@ -589,6 +810,7 @@ void Server::_processCommands(Connection *author, const std::string &msg)
 
 void Server::_processBlocklistControl(Connection &author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (args.empty())
 		return;
 	if (args[0] == "__blockcap") {
@@ -628,8 +850,7 @@ void Server::_processBlocklistControl(Connection &author, const std::vector<std:
 
 	RecentOpponent opponent;
 	{
-		std::lock_guard<std::mutex> lock(this->_recentOpponentsMutex);
-		auto found = this->_recentOpponents.find(author.getId());
+		auto found = this->_recentOpponents.find(author.token());
 		if (found == this->_recentOpponents.end() || std::chrono::steady_clock::now() >= found->second.expiresAt)
 			return;
 		opponent = found->second;
@@ -648,12 +869,9 @@ void Server::_processBlocklistControl(Connection &author, const std::vector<std:
 
 void Server::_registerToMainServer()
 {
-#ifdef _DEBUG
-	return;
-#endif
 #ifndef _LOBBYNOLOG
 	logMutex.lock();
-	std::cout << "Registering lobby '" << this->_infos.name << "' to the server: " << static_cast<int>(this->_infos.maxPlayers) << " max slots" << std::endl;
+	logLine() << "Registering lobby '" << this->_infos.name << "' to the server: " << static_cast<int>(this->_infos.maxPlayers) << " max slots" << std::endl;
 	logMutex.unlock();
 #endif
 	this->_mainServerThread = std::thread([this]{
@@ -675,12 +893,25 @@ void Server::_registerToMainServer()
 		strcpy(buffer, MAIN_SERVER_HOST);
 		servPort = 5254;
 #endif
-		std::cout << "Main server is " << buffer << ":" << servPort << std::endl;
-		socket.connect(buffer, servPort);
+		logLine() << "Main server is " << buffer << ":" << servPort << std::endl;
+		socket.setBlocking(true);
+		socket.connect(buffer, servPort, sf::seconds(3));
+		socket.setBlocking(false);
+		size_t offset = 0;
 		while (this->_opened) {
-			if (socket.send(&packet, sizeof(packet)) == sf::Socket::Disconnected)
-				socket.connect(buffer, servPort);
-			for (int i = 0; i < 100 && this->_opened; i++)
+			size_t sent = 0;
+			const auto status = socket.send(packet + offset, sizeof(packet) - offset, sent);
+			offset += sent;
+			if (status == sf::Socket::Disconnected || status == sf::Socket::Error) {
+				socket.disconnect();
+				socket.setBlocking(true);
+				socket.connect(buffer, servPort, sf::seconds(3));
+				socket.setBlocking(false);
+				offset = 0;
+			}
+			const int pause = offset && offset < sizeof(packet) ? 1 : 100;
+			if (offset == sizeof(packet)) offset = 0;
+			for (int i = 0; i < pause && this->_opened; i++)
 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
 	});
@@ -691,37 +922,81 @@ void Server::close()
 	this->_opened = false;
 }
 
+void Server::_refreshAnnouncement()
+{
+	const char *directory = std::getenv("HOME");
+	std::ifstream input(directory ? std::string(directory) + "/info.txt" : "info.txt", std::ios::binary);
+	std::string content;
+	if (input) { char buffer[4096]; input.read(buffer, sizeof(buffer)); content.assign(buffer, static_cast<size_t>(input.gcount())); }
+	if (content.empty()) content = "公告：请注意以下规则\n1.请遵循对局礼仪，最后一局前请last，结束后请谢谢指教\n2.请勿随意esc，包括对局进行过程中和自己输了但对局为完全结束时\n3.请勿蹲起、鞭尸\n如果遇到了有关问题，请使用*report进行举报";
+	_state->invoke([&] { _infoContent = std::move(content); });
+}
+
+void Server::_requestSpectatorEndpoints(MachineState &machine)
+{
+	const auto token = std::to_string(_spectatorInstance) + "-" + std::to_string(machine.matchGeneration);
+	Lobbies::PacketMessage request{Lobbies::BLOCKLIST_CONTROL_CHANNEL, 0, "SPECREQ1 " + token};
+	for (auto player : machine.players)
+		if (player && player->spectatorEndpointCapable) player->send(&request, sizeof(request));
+}
+
+std::string Server::_makeSpectatorSnapshot()
+{
+	_state->requireOwner();
+	nlohmann::json snapshot = {
+		{"lobby", this->_port},
+		{"instance", this->_spectatorInstance},
+		{"games", nlohmann::json::array()}
+	};
+	{
+		auto versionHex = [](const unsigned char *version) {
+			static constexpr char digits[] = "0123456789abcdef";
+			std::string result(32, '0');
+			for (size_t i = 0; i < 16; i++) {
+				result[i * 2] = digits[version[i] >> 4];
+				result[i * 2 + 1] = digits[version[i] & 0x0F];
+			}
+			return result;
+		};
+		for (const auto &[id, machine] : this->_machines) {
+			if (!machine.gameInProgress || !machine.host || !machine.players[0] || !machine.players[1])
+				continue;
+			const auto &room = machine.host->getRoomInfo();
+			if ((room.ip.empty() || !room.port) && (room.ipv6.empty() || !room.port6))
+				continue;
+			auto guest = machine.players[0] == machine.host ? machine.players[1] : machine.players[0];
+			auto candidates = nlohmann::json::array();
+			bool spectatingAllowed = true;
+			for (size_t seat = 0; seat < 2; ++seat) {
+				const auto &report = machine.spectatorEndpoints[seat];
+				if (!report.present) continue;
+				spectatingAllowed = spectatingAllowed && report.allowed;
+				if (!report.allowed) continue;
+				const auto role = machine.players[seat] == machine.host ? "host" : "client";
+				if (report.port) candidates.push_back({{"host", report.ipv4}, {"port", report.port}, {"role", role}});
+				if (report.port6) candidates.push_back({{"host", report.ipv6}, {"port", report.port6}, {"role", role}});
+			}
+			snapshot["games"].push_back({
+				{"lobby_name", this->_infos.name},
+				{"spectator_candidates", candidates}, {"spectating_allowed", spectatingAllowed},
+				{"machine", id}, {"generation", machine.matchGeneration},
+				{"host", room.ip}, {"port", room.port},
+				{"ipv6", room.ipv6}, {"port6", room.port6},
+				{"host_ip", machine.host->getIp().toString()},
+				{"client_ip", guest->getIp().toString()},
+				{"game_id", versionHex(machine.host->getVersionString())},
+				{"host_name", machine.host->getName()}, {"client_name", guest->getName()}
+			});
+		}
+	}
+
+	return snapshot.dump();
+}
+
 void Server::_publishSpectatorSnapshot()
 {
 	try {
-		nlohmann::json snapshot = {
-			{"lobby", this->_port},
-			{"instance", this->_spectatorInstance},
-			{"games", nlohmann::json::array()}
-		};
-		{
-			std::lock_guard<std::mutex> lock(this->_machinesMutex);
-			for (const auto &[id, host] : this->_spectatorHosts) {
-				auto machine = this->_machines.find(id);
-				if (machine == this->_machines.end() || machine->second.size() < 2)
-					continue;
-				const auto &players = machine->second;
-				if (host != players[0] && host != players[1])
-					continue;
-				const auto &room = host->getRoomInfo();
-				if (room.ip.empty() || !room.port)
-					continue;
-				auto *guest = players[0] == host ? players[1] : players[0];
-				snapshot["games"].push_back({
-					{"machine", id}, {"generation", this->_spectatorGenerations.at(id)},
-					{"host", room.ip}, {"port", room.port},
-					{"host_ip", host->getIp().toString()},
-					{"client_ip", guest->getIp().toString()},
-					{"host_name", host->getName()}, {"client_name", guest->getName()}
-				});
-			}
-		}
-		auto data = snapshot.dump();
+		auto data = _state->invoke([&] { return _makeSpectatorSnapshot(); });
 		if (data.size() > 60000)
 			return;
 		unsigned short controlPort = 18081;
@@ -734,17 +1009,186 @@ void Server::_publishSpectatorSnapshot()
 		sf::UdpSocket socket;
 		socket.send(data.data(), data.size(), sf::IpAddress::LocalHost, controlPort);
 	} catch (const std::exception &e) {
-		std::cerr << "Spectator snapshot failed: " << e.what() << std::endl;
+		logLine(AsyncLog::Priority::Critical) << "Spectator snapshot failed: " << e.what() << std::endl;
+	}
+}
+
+void Server::_updateAutoKickBattleStatus(Connection &connection, Lobbies::BattleStatus status)
+{
+	_state->requireOwner();
+
+	uint64_t authorizedGeneration = 0;
+
+	if (status == Lobbies::BATTLE_STATUS_PLAYING) {
+		auto machineId = connection.getActiveMachine();
+
+		if (machineId) {
+			auto machineIt = this->_machines.find(*machineId);
+
+			if (machineIt != this->_machines.end()) {
+				auto &machine = machineIt->second;
+
+				if (
+					machine.gameInProgress &&
+					(machine.players[0] == &connection || machine.players[1] == &connection)
+				)
+					authorizedGeneration = machine.matchGeneration;
+			}
+		}
+	}
+	connection.updateAutoKickBattleStatus(status, authorizedGeneration);
+}
+
+void Server::_receiveNetworkUdp(const std::vector<std::shared_ptr<Connection>> &clients)
+{
+	if (!_networkUdpBound) return;
+	for (unsigned i=0;i<512;++i) {
+		char bytes[128];
+		size_t size=0;
+		sf::IpAddress address;
+		unsigned short port=0;
+		const auto status=_networkUdp.receive(bytes,sizeof(bytes),size,address,port);
+		if (status==sf::Socket::NotReady) break;
+		if (status!=sf::Socket::Done || size<1+LobbyNetwork::TokenSize || size>LobbyNetwork::DatagramSize) continue;
+		const std::string_view data(bytes,size);
+		if (data.front()!='R' && data.front()!='E') continue;
+		for (const auto &client:clients) {
+			if (!client->networkCapable || client->networkUdpToken.empty() || client->getIp()!=address ||
+				data.substr(1,LobbyNetwork::TokenSize)!=client->networkUdpToken) continue;
+			if (data.front()=='R' && size==1+LobbyNetwork::TokenSize) {
+				// Register only when seeking a UDP route; do not let repeated
+				// registration replace an endpoint during a live probe.
+				if (!client->networkUdpPort) client->networkUdpPort=port;
+			} else if (data.front()=='E' && port==client->networkUdpPort &&
+				client->networkProbeUdp && !client->networkNonce.empty() &&
+				data.substr(1+LobbyNetwork::TokenSize)==client->networkNonce) {
+				const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+					std::chrono::steady_clock::now()-client->networkProbeSent).count();
+				client->networkQuality.add(static_cast<unsigned>((std::min)(elapsed,int64_t{3000})));
+				client->networkNonce.clear();
+				client->networkUdpMisses=0;
+			}
+			break;
+		}
+	}
+}
+
+void Server::_publishNetworkGrades(const std::vector<std::shared_ptr<Connection>> &clients,
+	bool refresh, Connection *snapshot)
+{
+	std::string grades = "Q";
+	auto flush = [&] {
+		if (grades.size() == 1) return;
+		const Lobbies::PacketMessage packet{LobbyNetwork::Channel, 0, grades};
+		if (snapshot) {
+			snapshot->send(&packet, sizeof(packet));
+		} else {
+			const auto payload = OutboundQueue::copy(&packet, sizeof(packet));
+			for (const auto &client : clients)
+				if (client->networkCapable) client->sendShared(payload);
+		}
+		grades = "Q";
+	};
+	for (const auto &client : clients) {
+		const auto grade = client->networkDisplayGrade.shown;
+		if (!client->networkCapable || !grade || (!refresh && !client->networkGradeDirty)) continue;
+		const auto entry = " " + std::to_string(client->getId()) + ":" + std::to_string(grade);
+		if (grades.size() + entry.size() > Lobbies::MAX_SHORT_MESSAGE_TEXT) flush();
+		grades += entry;
+		if (!snapshot) client->networkGradeDirty = false;
+	}
+	flush();
+}
+
+void Server::_updateNetworkQuality()
+{
+	using namespace std::chrono;
+	const auto now=steady_clock::now();
+	constexpr auto interval=seconds(1);
+	const auto clients=_recipients();
+	_receiveNetworkUdp(clients);
+	for (const auto &client:clients) {
+		if (!client->networkCapable || now<client->networkNextProbe) continue;
+		client->networkNextProbe=now+interval;
+		bool exhaustedUdpRetries = false;
+		if (!client->networkNonce.empty()) {
+			if (!client->networkProbeUdp) {
+				client->networkQuality.add(3000);
+			} else if (++client->networkUdpMisses >= LobbyNetwork::UdpAttempts) {
+				client->networkUdpPort=0;
+				client->networkUdpRetry=now+seconds(15);
+				client->networkUdpMisses=0;
+				exhaustedUdpRetries=true;
+			}
+		}
+		if (!client->networkUdpToken.empty() && !client->networkUdpPort && now>=client->networkUdpRetry) {
+			Lobbies::PacketMessage offer{LobbyNetwork::Channel,0,"U"+client->networkUdpToken};
+			client->send(&offer,sizeof(offer));
+			client->networkUdpRetry=now+seconds(5);
+		}
+		const bool useUdp=client->networkUdpPort!=0;
+		if (useUdp!=client->networkProbeUdp) client->networkQuality={};
+		client->networkProbeUdp=useUdp;
+		client->networkNonce=std::to_string(now.time_since_epoch().count());
+		client->networkProbeSent=steady_clock::now();
+		Lobbies::PacketMessage ping{LobbyNetwork::Channel,0,"P"+client->networkNonce};
+		if (useUdp) {
+			const auto datagram="D"+client->networkUdpToken+client->networkNonce;
+			_networkUdp.send(datagram.data(),datagram.size(),client->getIp(),client->networkUdpPort);
+		} else
+			client->send(&ping,sizeof(ping));
+		// The next datagram uses a new nonce and timestamp, so a delayed reply
+		// to an earlier attempt cannot inflate the RTT of a retry.
+		const auto previousGrade=client->networkDisplayGrade.shown;
+		const auto grade=exhaustedUdpRetries ? client->networkDisplayGrade.confirmTimeout() :
+			client->networkQuality.fresh ?
+				client->networkDisplayGrade.update(client->networkQuality.grade(),now,client->networkQuality.takeLatestGrade()) :
+				client->networkDisplayGrade.shown;
+		if (grade!=previousGrade) client->networkGradeDirty=true;
+	}
+	if (now >= _nextNetworkGradePublish) {
+		_nextNetworkGradePublish = now + interval;
+		// Existing clients expire a grade 15 seconds after its last update.
+		const bool refresh = now >= _nextNetworkGradeRefresh;
+		if (refresh) _nextNetworkGradeRefresh = now + seconds(10);
+		_publishNetworkGrades(clients, refresh);
+	}
+}
+
+void Server::_checkInactivePlayers()
+{
+	_state->requireOwner();
+	const auto now = std::chrono::steady_clock::now();
+	if (now - _lastAutoKickCheck < std::chrono::seconds(1)) return;
+	_lastAutoKickCheck = now;
+	if (!_autoKickEnabled) return;
+	const auto timeout = _autoKickTimeout;
+	std::unordered_set<uint64_t> battleSeats;
+	battleSeats.reserve(_connections.size());
+	for (const auto &[id, machine] : _machines) {
+		(void)id;
+		for (const auto &member : machine.players)
+			if (auto player = member.lock()) battleSeats.insert(player->token());
+	}
+	// Decisions and activity/machine transitions run on the same owner, so no
+	// stale enabled/timeout or membership snapshot can race the final kick.
+	for (auto &connection : _connections) {
+		if (!connection->isConnected() || !connection->isInit() || connection->isClosing()) continue;
+		const bool occupiesBattleSeat = battleSeats.count(connection->token()) != 0;
+		connection->setBattleSeatAutoKickExempt(occupiesBattleSeat,
+			occupiesBattleSeat ? "battle-seat-repair" : "battle-seat-repair-cleared");
+		if (connection->shouldAutoKick(timeout))
+			connection->kick("Kicked for being inactive for " + std::to_string(timeout.count()) + " minutes.");
 	}
 }
 
 bool Server::_onPlayerJoinArcade(Connection &connection, unsigned int aid, bool force)
 {
+	_state->requireOwner();
 	sendDebug("Server::_onPlayerJoinArcade()");
-	this->_machinesMutex.lock();
-	if (connection.getBattleStatus()) {
+
+	if (connection.getActiveMachine()) {
 		if (!force) {
-			this->_machinesMutex.unlock();
 			return false;
 		}
 		this->_leaveArcade(connection);
@@ -752,30 +1196,31 @@ bool Server::_onPlayerJoinArcade(Connection &connection, unsigned int aid, bool 
 
 	connection.setNotPlaying();
 	auto &machine = this->_machines[aid];
-	if (machine.size() == 1) {
-		auto *host = machine[0];
-		bool hostBlocked = host->blocksOpponent(
+	auto referencePlayer = machine.players[0] ? machine.players[0] : machine.players[1];
+	if (referencePlayer && !machine.gameInProgress && (!machine.players[0] || !machine.players[1])) {
+		auto referenceBlocked = referencePlayer->blocksOpponent(
 			connection.getName(), connection.getRealName(), connection.getIp().toString()
 		);
-		bool joiningBlocked = connection.blocksOpponent(
-			host->getName(), host->getRealName(), host->getIp().toString()
+		auto joiningBlocked = connection.blocksOpponent(
+			referencePlayer->getName(), referencePlayer->getRealName(), referencePlayer->getIp().toString()
 		);
-		if (hostBlocked || joiningBlocked) {
+		if (referenceBlocked || joiningBlocked) {
 			std::string reason = "无法加入该对战机。\nUnable to join this arcade machine.";
 			if (connection.supportsBlocklist())
-				reason = hostBlocked
+				reason = referenceBlocked
 					? "You have been blacklisted by this player."
 					: "This player is in your blacklist.";
 			Lobbies::PacketMessage blockedMessage{0xFF0000, 0, reason};
 			Lobbies::PacketArcadeLeave leave{connection.getId()};
 			connection.send(&blockedMessage, sizeof(blockedMessage));
 			connection.send(&leave, sizeof(leave));
-			this->_machinesMutex.unlock();
+			connection.setNotPlaying();
+
 			return true;
 		}
 	}
 
-	if (!machine.empty() && memcmp(machine[0]->getVersionString(), connection.getVersionString(), 16) != 0) {
+	if (referencePlayer && memcmp(referencePlayer->getVersionString(), connection.getVersionString(), 16) != 0) {
 		bool foundVersion = false;
 		std::string message = "Cannot join arcade " + std::to_string(aid) + " because the players here are using a different netplay version than you.\nYour version: ";
 
@@ -796,12 +1241,12 @@ bool Server::_onPlayerJoinArcade(Connection &connection, unsigned int aid, bool 
 		foundVersion = false;
 		message += "\nTheir version: ";
 		for (unsigned i = 0; i < sizeof(versionNamesFull) / sizeof(*versionNamesFull); i++) {
-			if (memcmp(versions[i * 2], machine[0]->getVersionString(), 16) == 0) {
+			if (memcmp(versions[i * 2], referencePlayer->getVersionString(), 16) == 0) {
 				message += std::string(versionNamesFull[i]) + " with SWR.";
 				foundVersion = true;
 				break;
 			}
-			if (memcmp(versions[i * 2 + 1], machine[0]->getVersionString(), 16) == 0) {
+			if (memcmp(versions[i * 2 + 1], referencePlayer->getVersionString(), 16) == 0) {
 				message += std::string(versionNamesFull[i]) + " without SWR.";
 				foundVersion = true;
 				break;
@@ -815,21 +1260,21 @@ bool Server::_onPlayerJoinArcade(Connection &connection, unsigned int aid, bool 
 
 		connection.send(&errPacket, sizeof(errPacket));
 		connection.send(&leave, sizeof(leave));
-		this->_machinesMutex.unlock();
+
 		return false;
 	}
 
-	if (!machine.empty()) {
+	if (referencePlayer) {
 		auto mySoku2 = connection.getSoku2Version();
-		auto theirSoku2 = machine[0]->getSoku2Version();
+		auto theirSoku2 = referencePlayer->getSoku2Version();
+		bool bothPlayersUseTheirVersion = machine.players[0] && machine.players[1] &&
+			machine.players[1]->getSoku2Version().major == theirSoku2.major &&
+			machine.players[1]->getSoku2Version().minor == theirSoku2.minor &&
+			machine.players[1]->getSoku2Version().letter == theirSoku2.letter;
 
 		if (
 			(theirSoku2.major || theirSoku2.minor) &&
-			(theirSoku2.forceSoku2 || (machine.size() >= 2 && (
-				machine[1]->getSoku2Version().major == theirSoku2.major &&
-				machine[1]->getSoku2Version().minor == theirSoku2.minor &&
-				machine[1]->getSoku2Version().letter== theirSoku2.letter
-			))) &&
+			(theirSoku2.forceSoku2 || bothPlayersUseTheirVersion) &&
 			(theirSoku2.major != mySoku2.major || theirSoku2.minor != mySoku2.minor || theirSoku2.letter != mySoku2.letter)
 		) {
 			std::string message = "Cannot join arcade " + std::to_string(aid) + " because your Soku2 version mismatches.\nYour version: ";
@@ -850,75 +1295,108 @@ bool Server::_onPlayerJoinArcade(Connection &connection, unsigned int aid, bool 
 
 			connection.send(&errPacket, sizeof(errPacket));
 			connection.send(&leave, sizeof(leave));
-			this->_machinesMutex.unlock();
+
 			return false;
 		}
 	}
 
 	Lobbies::PacketMessage msgPacket{0x00FFFF, 0, "You joined arcade " + std::to_string(aid) + "."};
 	Lobbies::PacketArcadeEngage engage{connection.getId(), aid};
+	bool gameInProgress = machine.gameInProgress;
+	int openBattleSeat = !machine.players[0] ? 0 : (!machine.players[1] ? 1 : -1);
+	bool spectator = gameInProgress || openBattleSeat < 0;
 
 	connection.setActiveMachine(aid);
+	connection.clearAutoKickMatch("arcade-entry", false);
+	connection.setBattleSeatAutoKickExempt(!spectator, spectator ? "spectator-entry" : "battle-seat-entry");
 	connection.send(&msgPacket, sizeof(msgPacket));
 
-	sendDebug("Machine size " + std::to_string(machine.size()) + ".");
-	if (!machine.empty() && machine[0]->getBattleStatus() == Lobbies::BATTLE_STATUS_PLAYING) {
-		Lobbies::PacketGameStart packet{machine[0]->getRoomInfo().ip, machine[0]->getRoomInfo().port, machine[0]->getRoomInfo().ipv6, machine[0]->getRoomInfo().port6, true};
-
-		connection.send(&packet, sizeof(packet));
-	} else if (machine.size() >= 2 && machine[1]->getBattleStatus() == Lobbies::BATTLE_STATUS_PLAYING) {
-		Lobbies::PacketGameStart packet{machine[1]->getRoomInfo().ip, machine[1]->getRoomInfo().port, machine[1]->getRoomInfo().ipv6, machine[1]->getRoomInfo().port6, true};
-
-		connection.send(&packet, sizeof(packet));
-	} else if (machine.size() == 1) {
-		if (!this->_startRoom(machine, connection)) {
+	if (!spectator) {
+		machine.players[openBattleSeat] = &connection;
+		if (machine.players[0] && machine.players[1] && !this->_startRoom(machine, connection)) {
 			sendDebug("this->_startRoom(machine) failed.");
-			this->_machinesMutex.unlock();
+			machine.players[openBattleSeat] = nullptr;
+			connection.setBattleSeatAutoKickExempt(false, "battle-seat-start-failed");
+			connection.setNotPlaying();
+
 			return true;
 		}
-	} else
-		machine.push_back(&connection);
-	this->_machinesMutex.unlock();
+	} else {
+		machine.spectators.push_back(&connection);
 
-	this->_connectionsMutex.lock();
-	for (auto &c : this->_connections)
-		if (c->isInit())
-			c->send(&engage, sizeof(engage));
-	this->_connectionsMutex.unlock();
+		if (gameInProgress && machine.host) {
+			Lobbies::PacketGameStart packet{machine.host->getRoomInfo().ip, machine.host->getRoomInfo().port, machine.host->getRoomInfo().ipv6, machine.host->getRoomInfo().port6, true};
+
+			connection.send(&packet, sizeof(packet));
+		}
+	}
+	sendDebug("Machine size " + std::to_string((machine.players[0] != nullptr) + (machine.players[1] != nullptr) + machine.spectators.size()) + ".");
+
+	this->_broadcast(&engage, sizeof(engage));
 	return true;
 }
 
-void Server::_leaveArcade(Connection &connection)
+void Server::_leaveArcade(Connection &connection, bool connectionLost)
 {
+	_state->requireOwner();
 	sendDebug("Server::_leaveArcade()");
+	auto machineId = connection.getActiveMachine();
 
-	auto arcade = *connection.getActiveMachine();
-	auto &machine = this->_machines[arcade];
-	if (machine.size() >= 1 && (machine[0] == &connection ||
-		(machine.size() >= 2 && machine[1] == &connection)))
-		this->_spectatorHosts.erase(arcade);
+	if (!machineId) {
+		if (!connectionLost)
+			connection.clearAutoKickMatch("arcade-leave", connection.getAutoKickSnapshot().matchGeneration != 0);
+		return;
+	}
+	auto machineIt = this->_machines.find(*machineId);
+	if (machineIt == this->_machines.end()) {
+		connection.setBattleSeatAutoKickExempt(false, "missing-machine-leave");
+		if (!connectionLost)
+			connection.clearAutoKickMatch("missing-machine-leave", true);
+		connection.setNotPlaying();
+		return;
+	}
+	auto &machine = machineIt->second;
+	bool battleSeat = machine.players[0] == &connection || machine.players[1] == &connection;
 
-	if (connection.getBattleStatus() == Lobbies::BATTLE_STATUS_PLAYING && (
-		(!machine.empty() && machine[0] == &connection) ||
-		(machine.size() >= 2 && machine[1] == &connection)
-	)) {
+	if (machine.gameInProgress && battleSeat) {
 		// This is one of the players, so we boot everyone out
-		for (auto &c1 : machine) {
+		std::vector<Connection *> members;
+
+		for (auto player : machine.players)
+			if (player)
+				members.push_back(player.lock().get());
+		for (auto spectator : machine.spectators)
+			if (auto c = spectator.lock()) members.push_back(c.get());
+		for (auto *c1 : members) {
 			Lobbies::PacketArcadeLeave packet{c1->getId()};
+			bool detachedBattlePlayer = connectionLost && c1 != &connection &&
+				(c1 == machine.players[0] || c1 == machine.players[1]) && c1->isConnected() && c1->isInit();
 
-			this->_connectionsMutex.lock();
-			for (auto &c2 : this->_connections)
-				if (c2->getId() != connection.getId() && c2->isInit())
-					c2->send(&packet, sizeof(packet));
+			this->_broadcast(&packet, sizeof(packet), OutboundQueue::Traffic::Control, 0,
+				connection.getId(), detachedBattlePlayer ? c1 : nullptr);
 			c1->setNotPlaying();
-			this->_connectionsMutex.unlock();
+			c1->setBattleSeatAutoKickExempt(false, "battle-seat-leave");
+			if (detachedBattlePlayer)
+				c1->detachAutoKickMatch("peer-lobby-disconnected");
+			else
+				c1->clearAutoKickMatch("arcade-closed", c1 == machine.players[0] || c1 == machine.players[1]);
 		}
-		machine.clear();
+		machine.players = {};
+		machine.spectators.clear();
+		machine.gameInProgress = false;
+		machine.host = nullptr;
+		machine.matchGeneration = 0;
 	} else {
-		auto it = std::find(machine.begin(), machine.end(), &connection);
+		for (auto &player : machine.players)
+			if (player == &connection)
+				player = nullptr;
+		auto spectator = std::find(machine.spectators.begin(), machine.spectators.end(), &connection);
 
-		if (it != machine.end())
-			machine.erase(it);
+		if (spectator != machine.spectators.end())
+			machine.spectators.erase(spectator);
+		connection.setBattleSeatAutoKickExempt(false, battleSeat ? "battle-seat-leave" : "spectator-leave");
+		connection.clearAutoKickMatch(battleSeat ? "battle-seat-leave" : "spectator-leave", battleSeat);
+		connection.setNotPlaying();
 	}
 }
 
@@ -940,7 +1418,7 @@ std::vector<std::string> Server::_parseCommand(const std::string &msg)
 			q = !q;
 		else if (c == '\'' && !q)
 			sq = !sq;*/
-		else if (!isspace(c)/* || q || sq*/)
+		else if (!isspace(static_cast<unsigned char>(c))/* || q || sq*/)
 			token += c;
 		else {
 			result.push_back(token);
@@ -953,33 +1431,33 @@ std::vector<std::string> Server::_parseCommand(const std::string &msg)
 
 Connection *Server::_findPlayer(uint32_t id)
 {
-	this->_connectionsMutex.lock();
+	_state->requireOwner();
+
 	for (auto &c : this->_connections)
 		if (c->getId() == id) {
-			this->_connectionsMutex.unlock();
 			if (c->isInit())
 				return &*c;
 			return nullptr;
 		}
-	this->_connectionsMutex.unlock();
+
 	return nullptr;
 }
 
 Connection *Server::_findPlayer(const std::string &name)
 {
+	_state->requireOwner();
 	if (name.empty())
 		return nullptr;
 	if (name[0] != '@')
 		return this->_findPlayer(std::stoul(name));
-	this->_connectionsMutex.lock();
+
 	for (auto &c : this->_connections)
 		if ('@' + c->getName() == name) {
-			this->_connectionsMutex.unlock();
 			if (c->isInit())
 				return &*c;
 			return nullptr;
 		}
-	this->_connectionsMutex.unlock();
+
 	return nullptr;
 }
 
@@ -992,11 +1470,16 @@ const std::map<std::string, Server::Cmd> Server::_commands{
 };
 
 const std::map<std::string, Server::Cmd> Server::_adminCommands{
+	{"fireworks", {"start <hours>h | start [delay=2] [duration=480] | stop | status", "Controls rooftop fireworks for this lobby.", &Server::_fireworksCmd}},
 	{"ban",    {"<player> <reason>", "Bans a player by id or exact @name.\nExample:\n/ban @PinkySmile Repeated abuse\n/ban 1 Repeated abuse", &Server::_banCmd}},
 	{"banip",  {"<ip> <reason>", "Bans an IP address.\nExample:\n/banip 192.0.2.1 Repeated abuse", &Server::_banipCmd}},
 	{"kick",   {"<player> <reason>", "Kicks a player by id or exact @name.\nExample:\n/kick @PinkySmile Please reconnect\n/kick 1 Please reconnect", &Server::_kickCmd}},
 	{"say",    {"<message>", "Sends a message as the server.\nExample:\n/say Hello!", &Server::_sayCmd}},
 	{"warn",   {"<message>", "Sends an important message to everyone.\nExample:\n/warn The server will close in 5 minutes.", &Server::_warnCmd}},
+	{"startautokick", {"<minutes>", "Starts automatic kicking of inactive players.\nExample:\n/startautokick 30", &Server::_startAutoKickCmd}},
+	{"stopautokick",  {"", "Stops automatic kicking of inactive players.", &Server::_stopAutoKickCmd}},
+	{"checkautokick", {"[player]", "Displays detailed automatic kick state for all players or one player.", &Server::_checkAutoKickCmd}},
+	{"checkconnections", {"[player]", "Displays connection queues, traffic, handler latency and rate-limit counters. Use an id or exact @name.", &Server::_checkConnectionsCmd}},
 };
 
 void Server::sendSystemMessageTo(Connection *recipient, const std::string &msg, unsigned color)
@@ -1006,11 +1489,12 @@ void Server::sendSystemMessageTo(Connection *recipient, const std::string &msg, 
 
 		recipient->send(&m, sizeof(m));
 	} else
-		std::cout << msg << std::endl;
+		logLine(AsyncLog::Priority::Critical) << msg << std::endl;
 }
 
 void Server::_helpCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (!args.empty()) {
 		auto it = Server::_commands.find(args[0]);
 
@@ -1054,6 +1538,7 @@ void Server::_helpCmd(Connection *author, const std::vector<std::string> &args)
 
 void Server::_joinCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (args.empty())
 		return sendSystemMessageTo(author, "缺少玩家参数，请使用 /help join 查看帮助。\nMissing player argument. Use /help join for more information.", 0xFF0000);
 	if (!author)
@@ -1079,7 +1564,7 @@ void Server::_joinCmd(Connection *author, const std::vector<std::string> &args)
 
 void Server::_listCmd(Connection *author, const std::vector<std::string> &)
 {
-	this->_connectionsMutex.lock();
+	_state->requireOwner();
 
 	std::vector<Connection *> players;
 
@@ -1094,12 +1579,13 @@ void Server::_listCmd(Connection *author, const std::vector<std::string> &)
 
 	for (auto &c : players)
 		msg += "\n" + std::to_string(c->getId()) + ": " + c->getName();
-	this->_connectionsMutex.unlock();
+
 	sendSystemMessageTo(author, msg, 0xFFFF00);
 }
 
 void Server::_teleportCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (!author)
 		return sendSystemMessageTo(author, "只能在大厅内使用。\nCan only be used in a lobby.", 0xFF0000);
 	if (args.empty())
@@ -1129,6 +1615,7 @@ void Server::_teleportCmd(Connection *author, const std::vector<std::string> &ar
 
 void Server::_msgCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (!author)
 		return sendSystemMessageTo(author, "只能在大厅内使用。\nCan only be used in a lobby.", 0xFF0000);
 	if (args.empty())
@@ -1167,34 +1654,35 @@ void Server::_msgCmd(Connection *author, const std::vector<std::string> &args)
 	Lobbies::PacketMessage msgPacket1{-1, author ? author->getId() : 0, realMessage1};
 	Lobbies::PacketMessage msgPacket2{-1, author ? author->getId() : 0, realMessage2};
 
-	std::cout << '[' << (author ? author->getName() : std::string("*CONSOLE*")) << " -> " << player->getName() << "]: " << msg << std::endl;
+	logLine() << '[' << escapeLogField(author ? author->getName() : "*CONSOLE*") << " -> " << escapeLogField(player->getName()) << "]: " << escapeLogField(msg) << std::endl;
 	if (author)
-		author->send(&msgPacket2, sizeof(msgPacket2));
+		author->sendShared(OutboundQueue::copy(&msgPacket2, sizeof(msgPacket2)), OutboundQueue::Traffic::Chat);
 	for (auto &word : this->_bannedWords) {
 		auto pos = msg.find(word);
 
 		if (pos == std::string::npos)
 			continue;
-		if (pos != 0 && isalpha(msg[pos - 1]))
+		if (pos != 0 && isalpha(static_cast<unsigned char>(msg[pos - 1])))
 			continue;
-		if (pos != msg.size() - word.size() && isalpha(msg[pos + word.size()]))
+		if (pos != msg.size() - word.size() && isalpha(static_cast<unsigned char>(msg[pos + word.size()])))
 			continue;
-		std::cout << "Private message from " << (author ? author->getName() : std::string("*CONSOLE*")) << " to " << player->getName() << " has been shadow banned (" << msg.substr(pos, pos + word.size()) << ")" << std::endl;
+		logLine() << "Private message from " << escapeLogField(author ? author->getName() : "*CONSOLE*") << " to " << escapeLogField(player->getName()) << " has been shadow banned (" << escapeLogField(msg.substr(pos, word.size())) << ")" << std::endl;
 		return;
 	}
-	player->send(&msgPacket1, sizeof(msgPacket1));
+	player->sendShared(OutboundQueue::copy(&msgPacket1, sizeof(msgPacket1)), OutboundQueue::Traffic::Chat);
 }
 
 void Server::_reportCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (!author)
 		return sendSystemMessageTo(author, "只能在大厅内使用。\nCan only be used in a lobby.", 0xFF0000);
 	if (args.empty())
 		return sendSystemMessageTo(author, "缺少举报原因，请使用 /help report 查看帮助。\nMissing report reason. Use /help report for more information.", 0xFF0000);
 
-	auto hasExplicitPlayer = args[0].front() == '@' || std::all_of(args[0].begin(), args[0].end(), [](unsigned char chr) {
+	auto hasExplicitPlayer = !args[0].empty() && (args[0].front() == '@' || std::all_of(args[0].begin(), args[0].end(), [](unsigned char chr) {
 		return std::isdigit(chr);
-	});
+	}));
 	Connection *player = nullptr;
 	std::string reason;
 	if (hasExplicitPlayer) {
@@ -1218,10 +1706,9 @@ void Server::_reportCmd(Connection *author, const std::vector<std::string> &args
 		reason = join(args.begin(), args.end(), ' ');
 	if (reason.find_first_not_of(" \t\r\n") == std::string::npos)
 		return sendSystemMessageTo(author, "缺少举报原因，请使用 /help report 查看帮助。\nMissing report reason. Use /help report for more information.", 0xFF0000);
-	{
-		std::lock_guard<std::mutex> lock(logMutex);
-		std::cout << "[REPORT] " << author->getName() << " reported " << (player ? player->getName() : "<unspecified player>") << ": " << reason << std::endl;
-	}
+	if (!serverLog().push("[REPORT] " + escapeLogField(author->getName()) + " reported " +
+		escapeLogField(player ? player->getName() : "<unspecified player>") + ": " + escapeLogField(reason), AsyncLog::Priority::Critical))
+		return sendSystemMessageTo(author, "举报日志暂时繁忙，本次未记录，请稍候重试。\nReport logging is busy; this report was not recorded. Please try again later.", 0xFF0000);
 	sendSystemMessageTo(
 		author,
 		"举报已记录。请将证据发到群178884533，或私聊群管理员。\n"
@@ -1234,6 +1721,7 @@ void Server::_reportCmd(Connection *author, const std::vector<std::string> &args
 
 void Server::_banCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (args.empty())
 		return sendSystemMessageTo(author, "缺少玩家参数，请使用 /help ban 查看帮助。\nMissing player argument. Use /help ban for more information.", 0xFF0000);
 
@@ -1263,10 +1751,27 @@ void Server::_banCmd(Connection *author, const std::vector<std::string> &args)
 
 void Server::_banipCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (args.empty())
 		return sendSystemMessageTo(author, "缺少 IP 参数，请使用 /help banip 查看帮助。\nMissing IP argument. Use /help banip for more information.", 0xFF0000);
 
-	auto ip = sf::IpAddress(args.front());
+	// SFML's string constructor may resolve a hostname synchronously. This is an
+	// IP command; parse numeric IPv4 here so an admin typo cannot stall the owner.
+	std::array<sf::Uint8, 4> octets{};
+	size_t offset = 0;
+	const auto &address = args.front();
+	for (size_t i = 0; i < octets.size(); ++i) {
+		unsigned value = 0, digits = 0;
+		while (offset < address.size() && address[offset] >= '0' && address[offset] <= '9') {
+			value = value * 10 + address[offset++] - '0';
+			if (++digits > 3 || value > 255) break;
+		}
+		if (!digits || digits > 3 || value > 255 ||
+			(i < 3 ? offset == address.size() || address[offset++] != '.' : offset != address.size()))
+			return sendSystemMessageTo(author, "提供的 IP 地址无效。\nInvalid IP address provided.", 0xFF0000);
+		octets[i] = static_cast<sf::Uint8>(value);
+	}
+	auto ip = sf::IpAddress(octets[0], octets[1], octets[2], octets[3]);
 	auto reason = args.size() == 1 ? "Banned by an operator" : join(args.begin() + 1, args.end(), ' ');
 	std::string name;
 
@@ -1292,17 +1797,17 @@ void Server::_banipCmd(Connection *author, const std::vector<std::string> &args)
 
 	std::vector<Connection *> toKick;
 
-	this->_connectionsMutex.lock();
 	for (auto &c : this->_connections)
 		if (c->getIp() == ip && c->isInit())
 			toKick.push_back(&*c);
-	this->_connectionsMutex.unlock();
+
 	for (auto c : toKick)
 		c->kick(reason);
 }
 
 void Server::_kickCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	if (args.empty())
 		return sendSystemMessageTo(author, "缺少玩家参数，请使用 /help kick 查看帮助。\nMissing player argument. Use /help kick for more information.", 0xFF0000);
 
@@ -1323,6 +1828,7 @@ void Server::_kickCmd(Connection *author, const std::vector<std::string> &args)
 
 void Server::_sayCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	auto realMessage = "[*CONSOLE*]: " + join(args.begin(), args.end(), ' ');
 
 	for (char &i : realMessage) {
@@ -1334,7 +1840,7 @@ void Server::_sayCmd(Connection *author, const std::vector<std::string> &args)
 
 	Lobbies::PacketMessage msgPacket{-1, 0, realMessage};
 
-	std::cout << realMessage << std::endl;
+	logLine() << realMessage << std::endl;
 	for (auto &word : this->_bannedWords) {
 		auto pos = realMessage.find(word);
 
@@ -1344,21 +1850,18 @@ void Server::_sayCmd(Connection *author, const std::vector<std::string> &args)
 			continue;
 		if (pos != realMessage.size() - word.size() && isalpha(realMessage[pos + word.size()]))
 			continue;
-		std::cout << "Message from " << (author ? author->getName() : std::string("*CONSOLE*")) << " has been shadow banned (" << realMessage.substr(pos, pos + word.size()) << ")" << std::endl;
+		logLine() << "Message from " << escapeLogField(author ? author->getName() : "*CONSOLE*") << " has been shadow banned (" << escapeLogField(realMessage.substr(pos, word.size())) << ")" << std::endl;
 		if (author)
 			author->send(&msgPacket, sizeof(msgPacket));
 		return;
 	}
 
-	this->_connectionsMutex.lock();
-	for (auto &c : this->_connections)
-		if (c->isInit())
-			c->send(&msgPacket, sizeof(msgPacket));
-	this->_connectionsMutex.unlock();
+	this->_broadcast(&msgPacket, sizeof(msgPacket));
 }
 
 void Server::_warnCmd(Connection *author, const std::vector<std::string> &args)
 {
+	_state->requireOwner();
 	auto realMessage = join(args.begin(), args.end(), ' ');
 
 	for (char &i : realMessage) {
@@ -1371,12 +1874,398 @@ void Server::_warnCmd(Connection *author, const std::vector<std::string> &args)
 	Lobbies::PacketMessage msgPacket{0xFFFF00, 0, realMessage};
 	Lobbies::PacketImportantMessage msgPacket2{realMessage};
 
-	std::cout << realMessage << std::endl;
-	this->_connectionsMutex.lock();
-	for (auto &c : this->_connections)
-		if (c->isInit()) {
-			c->send(&msgPacket, sizeof(msgPacket));
-			c->send(&msgPacket2, sizeof(msgPacket2));
+	logLine() << realMessage << std::endl;
+	const auto message = OutboundQueue::copy(&msgPacket, sizeof(msgPacket));
+	const auto important = OutboundQueue::copy(&msgPacket2, sizeof(msgPacket2));
+
+	for (const auto &c : this->_recipients()) { c->sendShared(message); c->sendShared(important); }
+}
+
+void Server::_startAutoKickCmd(Connection *author, const std::vector<std::string> &args)
+{
+	_state->requireOwner();
+	if (args.size() != 1 || args[0].empty())
+		return sendSystemMessageTo(author, "用法：/startautokick <分钟>\nUsage: /startautokick <minutes>", 0xFF0000);
+
+	unsigned long long minutes;
+	size_t parsed = 0;
+
+	try {
+		if (!std::all_of(args[0].begin(), args[0].end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
+			throw std::invalid_argument("minutes");
+		minutes = std::stoull(args[0], &parsed);
+	} catch (const std::exception &) {
+		return sendSystemMessageTo(author, "不活跃时间必须为正整数分钟。\nThe inactivity time must be a positive whole number of minutes.", 0xFF0000);
+	}
+	if (
+		parsed != args[0].size() ||
+		minutes == 0 ||
+		minutes > static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::minutes>(std::chrono::steady_clock::duration::max()).count())
+	)
+		return sendSystemMessageTo(author, "不活跃时间必须为正整数分钟。\nThe inactivity time must be a positive whole number of minutes.", 0xFF0000);
+
+	{
+		for (auto &connection : this->_connections)
+			if (connection->isInit())
+				connection->markActive("autokick-started");
+		this->_autoKickTimeout = std::chrono::minutes(minutes);
+		this->_autoKickEnabled = true;
+	}
+
+	sendSystemMessageTo(author, "Automatic inactive-player kicking started with a " + std::to_string(minutes) + " minute timeout.", 0xFFFF00);
+}
+
+void Server::_stopAutoKickCmd(Connection *author, const std::vector<std::string> &args)
+{
+	_state->requireOwner();
+	if (!args.empty())
+		return sendSystemMessageTo(author, "用法：/stopautokick\nUsage: /stopautokick", 0xFF0000);
+
+	{
+		this->_autoKickEnabled = false;
+	}
+	sendSystemMessageTo(author, "Automatic inactive-player kicking stopped.", 0xFFFF00);
+}
+
+void Server::_checkConnectionsCmd(Connection *author, const std::vector<std::string> &args)
+{
+	_state->requireOwner();
+	if (args.size() > 1 || (!args.empty() && args[0].empty()))
+		return sendSystemMessageTo(author, "Usage: /checkconnections [id|@name]", 0xFF0000);
+	std::optional<uint32_t> filterId;
+	if (!args.empty() && args[0].front() != '@') {
+		try {
+			size_t parsed = 0;
+			auto value = std::stoull(args[0], &parsed);
+			if (parsed != args[0].size() || value > std::numeric_limits<uint32_t>::max() ||
+				!std::all_of(args[0].begin(), args[0].end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
+				throw std::invalid_argument("id");
+			filterId = static_cast<uint32_t>(value);
+		} catch (const std::exception &) {
+			return sendSystemMessageTo(author, "Player must be an id or an exact @name.", 0xFF0000);
 		}
-	this->_connectionsMutex.unlock();
+	}
+	struct Row { std::shared_ptr<Connection> connection; std::string name; bool initialized; };
+	std::vector<Row> connections;
+	{
+		// Identity and membership are read on their owner, including list-only sessions.
+
+		for (const auto &connection : this->_connections) {
+			if (!connection->isConnected()) continue;
+			if (filterId && connection->getId() != *filterId) continue;
+			auto name = connection->getName();
+			if (!args.empty() && !filterId && "@" + name != args[0]) continue;
+			connections.push_back({connection, std::move(name), connection->isInit()});
+		}
+	}
+	// Snapshots run on the owner; output only enqueues. Counters last for this TCP connection.
+	sendSystemMessageTo(author, "Connections=" + std::to_string(connections.size()) +
+		" | chat+private=2/s burst=6 commands=2/s burst=6 reports=1/10s burst=2"
+		" | counts=accepted/dropped (TCP lifetime)", 0xFFFF00);
+	FanoutBudget::Stats fanout;
+	{
+		fanout = this->_fanoutBudget.stats();
+	}
+	const auto logs = serverLog().stats();
+	const auto owner = _state->stats();
+#ifdef __linux__
+	const auto network = _network->stats();
+	sendSystemMessageTo(author, "Network=epoll threads=1 active=" + std::to_string(network.active) +
+		" waits=" + std::to_string(network.waits) + " events=" + std::to_string(network.events) +
+		" steps=" + std::to_string(network.steps) + " signals=" + std::to_string(network.signals), 0xFFFF00);
+#endif
+	sendSystemMessageTo(author, "State pending=" + std::to_string(owner.pending) + " bytes=" + std::to_string(owner.bytes) +
+		" peak=" + std::to_string(owner.peak) + " completed=" + std::to_string(owner.completed) +
+		" backpressure=" + std::to_string(owner.backpressure) + " failures=" + std::to_string(owner.failures) +
+		" oldestMs=" + std::to_string(owner.oldest.count()) + " maxWaitMs=" + std::to_string(owner.maxWait.count()) +
+		" maxHandlerMs=" + std::to_string(owner.maxHandler.count()), 0xFFFF00);
+	sendSystemMessageTo(author, "Fanout bytes=" + std::to_string(fanout.bytes) + " accepted=" + std::to_string(fanout.accepted) +
+		" dropped=" + std::to_string(fanout.dropped) + " quietReserve=" + std::to_string(fanout.quietReserve) +
+		" | logQueued=" + std::to_string(logs.queuedBytes) + " logInFlight=" + std::to_string(logs.inFlightBytes) +
+		" logDroppedNormal=" + std::to_string(logs.droppedNormal) + " logDroppedCritical=" + std::to_string(logs.droppedCritical) +
+		" logSinkFailures=" + std::to_string(logs.sinkFailures), 0xFFFF00);
+	for (const auto &row : connections) {
+		const auto &connection = row.connection;
+		const auto state = connection->getNetworkSnapshot();
+		auto name = row.name;
+		for (auto &c : name)
+			if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F) c = '?';
+		if (name.size() > 64) name.resize(64);
+		std::string line = "#" + std::to_string(connection->getId()) + " " + name +
+			" token=" + std::to_string(state.token) + " session=" + std::to_string(state.session) +
+			" stateApplied=" + std::to_string(state.stateApplied) + " stale=" + std::to_string(state.stateStale) +
+			" ingressPauses=" + std::to_string(state.ingressPauses) +
+			" init=" + (row.initialized ? "yes" : "no") +
+			" closing=" + (state.closing ? "yes" : "no") +
+			" | rxIdle=" + std::to_string(state.receiveIdle.count()) + "s" +
+			" rxBytes=" + std::to_string(state.receivedBytes) +
+			" txBytes=" + std::to_string(state.sentBytes) +
+			" rxPackets=" + std::to_string(state.receivedPackets) +
+			" handlerMaxUs=" + std::to_string(state.maxHandlerTime.count()) +
+			" | queued=" + std::to_string(state.queuedBytes) +
+			" peak=" + std::to_string(state.peakQueuedBytes) +
+			" frames=" + std::to_string(state.queuedFrames) +
+			" oldestMs=" + std::to_string(state.oldestQueuedFor.count()) +
+			" stall=" + std::to_string(state.sendStall.count()) + "s" +
+			" shedChat=" + std::to_string(state.shedChat) + " shedPosition=" + std::to_string(state.shedPosition) +
+			" coalesced=" + std::to_string(state.coalescedPosition) + " fanoutDropped=" + std::to_string(state.fanoutDropped) +
+			" rxSlices=" + std::to_string(state.receiveSlices) + " |";
+		line += " controlDropped=" + std::to_string(state.controlDropped);
+		for (size_t i = 0; i < MessageAdmission::KIND_COUNT; ++i)
+			line += " " + std::string(MessageAdmission::name(static_cast<MessageAdmission::Kind>(i))) + "=" +
+				std::to_string(state.messages.accepted[i]) + "/" + std::to_string(state.messages.dropped[i]);
+		if (state.closing) line += " cause=" + (state.transportFailure.empty() ? state.closeReason : state.transportFailure);
+		sendSystemMessageTo(author, line, 0xFFFF00);
+	}
+}
+
+void Server::_checkAutoKickCmd(Connection *author, const std::vector<std::string> &args)
+{
+	_state->requireOwner();
+	if (args.size() > 1 || (!args.empty() && args[0].empty()))
+		return sendSystemMessageTo(author, "用法：/checkautokick [玩家]\nUsage: /checkautokick [player]", 0xFF0000);
+
+	bool enabled;
+	std::chrono::minutes timeout{0};
+	{
+		enabled = this->_autoKickEnabled;
+		timeout = this->_autoKickTimeout;
+	}
+
+	std::vector<std::shared_ptr<Connection>> connections;
+	{
+		for (auto &connection : this->_connections)
+			if (connection->isConnected() && connection->isInit())
+				connections.push_back(connection);
+	}
+
+	if (!args.empty()) {
+		std::vector<std::shared_ptr<Connection>> filtered;
+		const auto &filter = args[0];
+
+		if (filter.front() == '@') {
+			for (auto &connection : connections)
+				if ("@" + connection->getName() == filter)
+					filtered.push_back(connection);
+		} else {
+			size_t parsed = 0;
+			unsigned long id;
+
+			try {
+				id = std::stoul(filter, &parsed);
+			} catch (const std::exception &) {
+				return sendSystemMessageTo(author, "玩家必须使用数字 ID 或准确的 @名称。\nPlayer must be an id or an exact @name.", 0xFF0000);
+			}
+			if (parsed != filter.size())
+				return sendSystemMessageTo(author, "玩家必须使用数字 ID 或准确的 @名称。\nPlayer must be an id or an exact @name.", 0xFF0000);
+			for (auto &connection : connections)
+				if (connection->getId() == id)
+					filtered.push_back(connection);
+		}
+		if (filtered.empty())
+			return sendSystemMessageTo(author, "没有在线玩家匹配 " + filter + "。\nNo connected player matches " + filter + ".", 0xFF0000);
+		connections = std::move(filtered);
+	}
+
+	auto statusName = [](Lobbies::BattleStatus status) {
+		switch (status) {
+		case Lobbies::BATTLE_STATUS_IDLE:
+			return "IDLE";
+		case Lobbies::BATTLE_STATUS_WAITING:
+			return "WAITING";
+		case Lobbies::BATTLE_STATUS_PLAYING:
+			return "PLAYING";
+		case Lobbies::BATTLE_STATUS_SPECTATING:
+			return "SPECTATING";
+		default:
+			return "INVALID";
+		}
+	};
+	auto formatDuration = [](std::chrono::seconds duration) {
+		auto total = std::max<long long>(0, duration.count());
+		auto hours = total / 3600;
+		auto minutes = total % 3600 / 60;
+		auto seconds = total % 60;
+		std::string result;
+
+		if (hours)
+			result += std::to_string(hours) + "h";
+		if (minutes || hours)
+			result += std::to_string(minutes) + "m";
+		return result + std::to_string(seconds) + "s";
+	};
+	auto safeName = [](std::string name) {
+		for (auto &c : name)
+			if (static_cast<unsigned char>(c) < 0x20 || c == 0x7F)
+				c = '?';
+		if (name.size() > 48)
+			name = name.substr(0, 48) + "...";
+		return name;
+	};
+	auto yesNo = [](bool value) { return value ? "yes" : "no"; };
+	std::vector<std::string> outputChunks;
+	auto storeChunk = [&outputChunks](std::string &chunk) {
+		if (!chunk.empty()) {
+			outputChunks.push_back(std::move(chunk));
+			chunk.clear();
+		}
+	};
+
+	unsigned tracked = 0;
+	unsigned due = 0;
+	unsigned seatExempt = 0;
+	unsigned matchExempt = 0;
+	unsigned spectators = 0;
+	unsigned seatMismatches = 0;
+	std::string details;
+	{
+		for (auto &connection : connections) {
+		auto snapshot = connection->getAutoKickSnapshot();
+		auto network = connection->getNetworkSnapshot();
+		std::string role = "none";
+		int machineId = -1;
+		bool machineGame = false;
+		uint64_t machineGeneration = 0;
+
+		for (auto &[id, machine] : this->_machines) {
+			if (machine.players[0] == connection.get())
+				role = "P1";
+			else if (machine.players[1] == connection.get())
+				role = "P2";
+			else if (std::find(machine.spectators.begin(), machine.spectators.end(), connection.get()) != machine.spectators.end())
+				role = "spectator";
+			else
+				continue;
+			machineId = id;
+			machineGame = machine.gameInProgress;
+			machineGeneration = machine.matchGeneration;
+			break;
+		}
+		bool authoritativeSeat = role == "P1" || role == "P2";
+		bool exempt = snapshot.clientReportFresh ? snapshot.clientExempt : snapshot.battleSeatExempt || snapshot.activeMatchExempt;
+		if (snapshot.battleSeatExempt)
+			seatExempt++;
+		if (snapshot.activeMatchExempt)
+			matchExempt++;
+		if (role == "spectator")
+			spectators++;
+		if (authoritativeSeat != snapshot.battleSeatExempt)
+			seatMismatches++;
+		if (!exempt) {
+			tracked++;
+			if (enabled && snapshot.inactiveFor >= timeout)
+				due++;
+		}
+
+		std::string decision;
+		if (snapshot.clientReportFresh && snapshot.clientExempt)
+			decision = "EXEMPT(client)";
+		else if (!snapshot.clientReportFresh && snapshot.battleSeatExempt && snapshot.activeMatchExempt)
+			decision = "EXEMPT(seat+match)";
+		else if (!snapshot.clientReportFresh && snapshot.battleSeatExempt)
+			decision = "EXEMPT(seat)";
+		else if (!snapshot.clientReportFresh && snapshot.activeMatchExempt)
+			decision = "EXEMPT(match)";
+		else if (!enabled)
+			decision = "TRACKED(disabled)";
+		else if (snapshot.inactiveFor >= timeout)
+			decision = "KICK-DUE";
+		else
+			decision = "TRACKED";
+
+		std::string remaining = "n/a";
+		if (enabled && !exempt) {
+			auto timeoutSeconds = std::chrono::duration_cast<std::chrono::seconds>(timeout);
+			remaining = snapshot.inactiveFor >= timeoutSeconds ? "due" : formatDuration(timeoutSeconds - snapshot.inactiveFor);
+		}
+		auto activeMachine = connection->getActiveMachine();
+		std::string line =
+			"#" + std::to_string(connection->getId()) + " " + safeName(connection->getName()) +
+			" | decision=" + decision +
+			" inactive=" + formatDuration(snapshot.inactiveFor) +
+			" source=" + (snapshot.clientReportFresh ? "client" : "server") +
+			" clientFresh=" + yesNo(snapshot.clientReportFresh) +
+			" clientAge=" + (snapshot.clientReportPresent ? formatDuration(snapshot.clientReportAge) : "n/a") +
+			" clientIdle=" + (snapshot.clientReportPresent ? formatDuration(snapshot.clientReportedIdle) : "n/a") +
+			" clientExempt=" + yesNo(snapshot.clientExempt) +
+			" serverInactive=" + formatDuration(snapshot.serverInactiveFor) +
+			" remaining=" + remaining +
+			" last=" + snapshot.lastActivityReason +
+			" | reported=" + statusName(snapshot.reportedStatus) +
+			" view=" + statusName(connection->getBattleStatus()) +
+			" stateAge=" + formatDuration(snapshot.stateAge) +
+			" state=" + snapshot.lastStateReason +
+			" nonPlayingPending=" + yesNo(snapshot.nonPlayingPending) +
+			" nonPlayingFor=" + formatDuration(snapshot.nonPlayingFor) +
+			" | activeMachine=" + (activeMachine ? std::to_string(*activeMachine) : "none") +
+			" authoritativeMachine=" + (machineId >= 0 ? std::to_string(machineId) : "none") +
+			" role=" + role +
+			" game=" + yesNo(machineGame) +
+			" seatFlag=" + yesNo(snapshot.battleSeatExempt) +
+			" matchFlag=" + yesNo(snapshot.activeMatchExempt) +
+			" detachedMatch=" + yesNo(snapshot.detachedMatchExempt) +
+			" detachedContext=" + yesNo(snapshot.detachedContext) +
+			" detachedRemaining=" + (snapshot.detachedContext ? formatDuration(snapshot.detachedMatchRemaining) : "n/a") +
+			" generation=" + std::to_string(snapshot.matchGeneration) + "/" + std::to_string(machineGeneration) +
+			" | rxIdle=" + formatDuration(network.receiveIdle) +
+			" sendStall=" + formatDuration(network.sendStall) +
+			" sendQueued=" + std::to_string(network.queuedBytes) +
+			" closing=" + yesNo(network.closing);
+
+			if (!details.empty() && details.size() + line.size() + 1 > 1150)
+				storeChunk(details);
+			if (!details.empty())
+				details += '\n';
+			details += line;
+		}
+	}
+	storeChunk(details);
+
+	std::string summary =
+		"Auto-kick " + std::string(enabled ? "ACTIVE" : "STOPPED") +
+		(enabled ? " timeout=" + std::to_string(timeout.count()) + "m" : "") +
+		" | players=" + std::to_string(connections.size()) +
+		" tracked=" + std::to_string(tracked) +
+		" due=" + std::to_string(due) +
+		" seatExempt=" + std::to_string(seatExempt) +
+		" matchExempt=" + std::to_string(matchExempt) +
+		" spectators=" + std::to_string(spectators) +
+		" seatMismatches=" + std::to_string(seatMismatches) + ".";
+	sendSystemMessageTo(author, summary, seatMismatches ? 0xFF8000 : 0xFFFF00);
+	for (auto &chunk : outputChunks)
+		sendSystemMessageTo(author, chunk, 0xFFFF00);
+}
+
+void Server::_fireworksCmd(Connection *author,const std::vector<std::string> &args)
+{
+    _state->requireOwner();
+    auto reply=[&](const std::string &text) {
+        if(author) { Lobbies::PacketMessage packet{-1,0,text}; author->send(&packet,sizeof(packet)); }
+        else logLine()<<text;
+    };
+    if(args.size()==1 && args[0]=="status") { reply(_fireworksState.encode()); return; }
+    if(args.size()==1 && args[0]=="stop") { ++_fireworksState.serial; _fireworksState.start=_fireworksState.end=0; }
+    else if(!args.empty() && args[0]=="start" && args.size()<=3) {
+        auto seconds=[](std::string s,int maximum) {
+            const bool hours=!s.empty() && s.back()=='h';
+            if(hours) s.pop_back();
+            if(s.empty() || s.size()>5 || s.find_first_not_of("0123456789")!=std::string::npos) throw std::invalid_argument("number");
+            const int unit=hours ? 3600 : 1;
+            const int n=std::stoi(s);
+            if(n>maximum/unit) throw std::invalid_argument("range");
+            return n*unit;
+        };
+        try {
+            const bool hoursOnly=args.size()==2 && !args[1].empty() && args[1].back()=='h';
+            const int delay=args.size()>1 && !hoursOnly ? seconds(args[1],3600) : 2;
+            const int duration=args.size()>2 || hoursOnly ?
+                seconds(args.back(),FireworksControl::MaxDurationSeconds) : 480;
+            if(duration<1) throw std::invalid_argument("duration");
+            const auto now=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+            ++_fireworksState.serial; _fireworksState.start=now+delay*1000; _fireworksState.end=_fireworksState.start+duration*1000;
+        } catch(const std::exception &) { reply("Usage: /fireworks start <hours>h | start [delay 0..3600] [duration 1..86400 or 1h..24h] | stop | status"); return; }
+    } else { reply("Usage: /fireworks start <hours>h | start [delay 0..3600] [duration 1..86400 or 1h..24h] | stop | status"); return; }
+    Lobbies::PacketMessage packet{FireworksControl::Channel,0,_fireworksState.encode()};
+    for(const auto &client:_recipients()) if(client->fireworksCapable) client->send(&packet,sizeof(packet));
+    reply("Fireworks: "+_fireworksState.encode());
 }

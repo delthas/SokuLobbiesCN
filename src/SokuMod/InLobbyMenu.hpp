@@ -6,6 +6,11 @@
 #define SOKULOBBIES_INLOBBYMENU_HPP
 
 
+#include "RooftopFireworksSimulation.hpp"
+#include "RooftopFireworksRenderer.hpp"
+#include "RooftopFireworksTimeline.hpp"
+#include "RooftopFireworksAudio.hpp"
+#include "FireworksControl.hpp"
 #include <mutex>
 #include <thread>
 #include <queue>
@@ -15,11 +20,15 @@
 #include <unordered_set>
 #include <chrono>
 #include <atomic>
+#include <array>
 #include <Socket.hpp>
 #include <SokuLib.hpp>
 #include "Connection.hpp"
 #include "LobbyData.hpp"
 #include "LobbyMenu.hpp"
+#include "LobbyShortcutNavigation.hpp"
+
+class OptionsMenu;
 
 class InLobbyMenu : public SokuLib::IMenu {
 private:
@@ -29,6 +38,7 @@ private:
 	struct RelativeRatingCard {
 		std::string content;
 		std::vector<SokuLib::DrawUtils::Sprite> lines;
+		std::vector<SokuLib::DrawUtils::Sprite> gameCounts;
 	};
 	struct MessageText {
 		SokuLib::DrawUtils::Sprite sprite;
@@ -120,7 +130,21 @@ private:
 	std::chrono::steady_clock::time_point _nextTeleportAt{};
 	ElevatorMachine *_currentElevator = nullptr;
 	SokuLib::Vector2u _camera;
+	bool _freeCamera = false, _changeCardHeld = false;
 	float _zoom = 1;
+    bool _rooftopFireworksEnabled=true,_rooftopSoundEnabled=true,_fireworksActive=false;
+    FireworksControl::State _fireworksState;
+    struct NetworkStatus { unsigned grade; std::chrono::steady_clock::time_point seen; };
+    std::mutex _networkMutex;
+    std::unordered_map<uint32_t,NetworkStatus> _networkStatuses;
+    std::chrono::steady_clock::time_point _nextNetworkReport{};
+    bool _networkRequested=false;
+    void _updateNetworkSignal();
+    RooftopFX::Simulation _rooftopFireworks;
+    RooftopFX::SharedTimeline _rooftopFireworksTimeline;
+    RooftopFX::Renderer _rooftopFireworksRenderer;
+    RooftopFX::Audio _rooftopFireworksAudio;
+
 	std::shared_ptr<Connection> _connection;
 	SokuLib::MenuConnect *_parent;
 	bool _wasConnected = false;
@@ -154,6 +178,13 @@ private:
 		std::chrono::steady_clock::time_point expiresAt;
 	};
 	std::optional<RecentOpponent> _recentOpponent;
+	struct ChatOpponent {
+		uint32_t id;
+		std::string name;
+		bool active = true;
+		std::chrono::steady_clock::time_point expiresAt{};
+	};
+	std::optional<ChatOpponent> _chatOpponent;
 	std::mutex _recentOpponentMutex;
 	struct PlayerEmoteBubble {
 		unsigned emoteId;
@@ -217,7 +248,24 @@ private:
 	SokuLib::DrawUtils::RectangleShape _textCursor;
 	SokuLib::DrawUtils::Sprite _textSprite[2];
 	std::mutex _textMutex;
+	struct HostRegistration {
+		std::string profileName, message, url;
+		unsigned short port;
+		bool reportToKonni, chinese;
+	};
+	struct KonniRegistration {
+		std::string payload;
+		std::shared_ptr<std::atomic_bool> hostRunning;
+	};
+	// Both destinations share the host's lifetime, but not a request worker or
+	// deadline: an unavailable configured hostlist must not block Konni.
+	struct HostRegistrationTasks : ClientLatestTaskQueue<HostRegistration> {
+		ClientLatestTaskQueue<KonniRegistration> konni;
+		void cancel() { ClientLatestTaskQueue<HostRegistration>::cancel(); konni.cancel(); }
+		void stop() { ClientLatestTaskQueue<HostRegistration>::stop(); konni.stop(); }
+	} _hostRegistrations;
 	std::thread _hostThread;
+	std::thread _konniThread;
 	unsigned _textTimer = 0;
 	unsigned _lastPressed = 0;
 	unsigned _currentPlatform = 0;
@@ -238,6 +286,21 @@ private:
 	unsigned _emotePickerSelection = 0;
 	std::vector<unsigned> _emotePickerOrder;
 	bool _quickMessageMenuOpen = false;
+	LobbyShortcuts::Navigation _shortcuts;
+	std::unique_ptr<OptionsMenu> _shortcutOptions;
+	SokuLib::KeyInput _shortcutInput{};
+	std::array<bool, 256> _shortcutHeld{};
+	bool _shortcutBackHeld = false;
+	bool _shortcutOptionsBack = false;
+	bool _shortcutRatingNext = false, _shortcutRatingToggle = false;
+	unsigned _shortcutSelection = 0, _shortcutActionSelection = 0;
+	unsigned _shortcutQuickSelection = 0;
+	bool _shortcutLanguage = false;
+	std::array<SokuLib::DrawUtils::Sprite, 12> _shortcutLabels;
+	void _syncShortcutPage();
+	void _updateShortcuts(bool acceptInput);
+	void _renderShortcuts();
+	bool _canOpenShortcuts() const;
 	enum class EscapeOwner {
 		NATIVE_GAME,
 		LOBBY,
@@ -263,6 +326,24 @@ private:
 	SokuLib::Scene _keyboardEscapeScene = SokuLib::SCENE_TITLE;
 	bool _lobbyExitRequested = false;
 	bool _hostlistExitRequested = false;
+	std::atomic_bool _spectatorConnectPending{false};
+    struct SpectatorRouteResult {
+        uint64_t ticket;
+        uint32_t player;
+        uint8_t machine;
+        std::vector<std::string> names;
+        std::string ip;
+        unsigned short port;
+    };
+    std::future<SpectatorRouteResult> _spectatorRouteLookup;
+    std::optional<std::pair<std::string, unsigned short>> _spectatorRouteRequest;
+    std::atomic_bool _spectatorRouteAlive{true};
+    uint64_t _spectatorRouteTicket = 0;
+    bool _skipSpectatorRouteLookup = false;
+    void _beginSpectatorRoute(const std::string &ip, unsigned short port);
+    void _pollSpectatorRoute();
+    void _connectSpectatorEndpoint(const std::string &ip, unsigned short port);
+	std::atomic_llong _spectatorConnectStartedMs{0};
 	SokuLib::DrawUtils::Sprite _quickMessageSprites[9];
 	bool _quickMessageSpritesReady = false;
 	bool _chatPopupModeSpritesReady = false;
@@ -362,6 +443,8 @@ private:
 	void _updateRelativeRatingTarget();
 	void _renderRelativeRatings();
 	void _startHosting();
+	void _hostRegistrationLoop();
+	void _konniRegistrationLoop();
 	void _connectLoop();
 	void _messageBoxLoop();
 	void _runWorker(void (InLobbyMenu::*work)(), const char *label) noexcept;
@@ -394,7 +477,9 @@ public:
 	void updateChat(bool inGame);
 	void renderChat();
 	bool isInputing();
-	bool isEmotePickerOpen() const;
+	bool isShortcutPanelOpen() const;
+	bool usesPickerNavigation() const;
+	void captureShortcutInput(const SokuLib::KeyInput &input);
 	void routePendingHotkeys();
 	void onWindowKeyEvent(unsigned key, bool pressed, bool repeated);
 	void onInputFocusLost();

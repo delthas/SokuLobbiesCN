@@ -14,6 +14,7 @@
 #include <SokuLib.hpp>
 #include "Player.hpp"
 #include "Socket.hpp"
+#include "LobbyReachability.hpp"
 
 class Connection;
 class LobbyMenu : public SokuLib::IMenu {
@@ -29,6 +30,10 @@ private:
 		std::atomic_bool first{true};
 		bool passwd = false;
 		std::string redirectIpForLocalServer;
+		std::string connectIp; // Connection worker only: detect a newly resolved local route.
+		bool listPingSent = false; // Protected by _connectionsMutex; reset when transport changes.
+		std::atomic_bool hidden{false};
+		LobbyProbe probe; // Connection worker only after entry publication.
 
 	public:
 		Entry(const std::shared_ptr<Connection>& connection, const std::string& ip, unsigned short port);
@@ -53,13 +58,18 @@ private:
 	Socket _mainServer;
 	std::vector<std::shared_ptr<Entry>> _connections;
 	std::vector<std::shared_ptr<Entry>> _retiredEntries;
+	std::weak_ptr<Entry> _selectedLobby;
+	std::unique_ptr<HiddenLobbyStore> _hiddenLobbies;
 	unsigned char _menuState = 0;
 	std::atomic_bool _open = true;
-	bool _active = true;
+	std::atomic_bool _active = true;
 	std::thread _netThread;
 	std::thread _connectThread;
 	std::thread _masterThread;
 	std::thread _getIpv6Thread;
+	std::thread _getPublicIpThread;
+	std::mutex _publicIpMutex;
+	std::string _publicIp;
 	SokuLib::DrawUtils::Sprite _ui;
 	SokuLib::DrawUtils::Sprite _title;
 	SokuLib::DrawUtils::Sprite _hidden;
@@ -86,6 +96,7 @@ private:
 	void _stopWorkers();
 	void _runWorker(void (LobbyMenu::*work)(), const char *label) noexcept;
 	void _ipv6Loop();
+	void _publicIpLoop();
 	void _masterServerLoop();
 	void _connectLoop();
 	void _updateTopAvatarOffset();

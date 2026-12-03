@@ -11,11 +11,12 @@
 #include <stdexcept>
 #include "data.hpp"
 #include "LobbyData.hpp"
+#include "PublicIpLookupState.hpp"
 
 static std::mutex myIpv6Mutex;
 static std::string myIpv6("");
 static std::timed_mutex myIpMutex;
-static std::string myIp;
+static PublicIpLookupState myIpState;
 
 std::string getMyIp(const std::atomic_bool *cancel)
 {
@@ -37,8 +38,10 @@ std::string getMyIp(const std::atomic_bool *cancel)
 	std::unique_lock<std::timed_mutex> lock(myIpMutex, std::defer_lock);
 	while (!lock.try_lock_for(std::chrono::milliseconds(50))) checkCancelled();
 	checkCancelled();
-	if (!myIp.empty())
-		return myIp;
+	if (!myIpState.address.empty())
+		return myIpState.address;
+	if (myIpState.coolingDown(PublicIpLookupState::Clock::now()))
+		throw std::runtime_error(myIpState.failure);
 
 	puts("Fetching public IP");
 	try {
@@ -47,16 +50,17 @@ std::string getMyIp(const std::atomic_bool *cancel)
 		if (!WideCharToMultiByte(CP_UTF8, 0, buffer2, -1, buffer, sizeof(buffer), nullptr, nullptr))
 			throw std::runtime_error("Invalid public IP service configuration");
 
-		auto ip = lobbyData->httpRequest(buffer, "GET", "", 16000, cancel);
+		auto ip = lobbyData->httpRequest(buffer, "GET", "", 16000, true, cancel);
 
 		ip.erase(0, ip.find_first_not_of(" \n\r\t"));
 		ip.erase(ip.find_last_not_of(" \n\r\t") + 1);
 		checkCancelled();
 		if (ip.empty()) throw std::runtime_error("Public IP service returned an empty address");
-		myIp = std::move(ip);
-		printf("My ip is %s\n", myIp.c_str());
-		return myIp;
+		myIpState.succeeded(std::move(ip));
+		printf("My ip is %s\n", myIpState.address.c_str());
+		return myIpState.address;
 	} catch (std::exception &e) {
+		if (!cancel || cancel->load()) myIpState.failed(e.what(), PublicIpLookupState::Clock::now());
 		printf("Error: %s\n", e.what());
 		throw;
 	}

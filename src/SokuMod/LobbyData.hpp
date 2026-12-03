@@ -116,6 +116,7 @@ public:
 		LAYERTYPE_CLOCK,
 	};
 	struct Layer {
+		bool fireworksSky=false,fireworksSurface=false;
 		LayerType type;
 		SokuLib::DrawUtils::Sprite *image;
 	};
@@ -126,9 +127,16 @@ public:
 		SokuLib::Vector2i center;
 	};
 	struct Background {
+		bool rooftopFireworks=false;
+		bool daylight = false;
+		bool mansionV2 = false;
 		unsigned short id = 0;
 		SokuLib::Vector2u size;
 		std::list<SokuLib::DrawUtils::Sprite> images;
+		std::map<SokuLib::DrawUtils::Sprite *, std::filesystem::path> imagePaths;
+		std::map<SokuLib::DrawUtils::Sprite *, SokuLib::DrawUtils::Sprite> customImages;
+		std::optional<unsigned> loadedBackgroundMode;
+		SokuLib::DrawUtils::Sprite simpleBackground;
 		std::vector<Layer> layers;
 		std::vector<Platform> platforms;
 		std::vector<ArcadePlacement> arcades;
@@ -140,7 +148,10 @@ public:
 
 		Background() = default;
 		Background(const Background &) { assert(false); }
+		void prepareCustomImages(unsigned mode);
+		SokuLib::DrawUtils::Sprite *imageFor(SokuLib::DrawUtils::Sprite *original);
 	};
+	static std::filesystem::path customBackgroundFolder(unsigned mode);
 	struct Emote {
 		unsigned short id = 0;
 		std::string filepath;
@@ -167,6 +178,7 @@ public:
 		std::string file;
 		SokuLib::DrawUtils::Sprite sprite;
 		SokuLib::DrawUtils::Sprite overlay;
+		SokuLib::DrawUtils::Texture plainTexture;
 		SokuLib::Vector2i animationOffsets;
 		unsigned frameRate;
 		unsigned frameCount;
@@ -210,6 +222,7 @@ public:
 	};
 	bool achievementsLocked = false;
 	ArcadeData arcades;
+	ArcadeData mansionArcades;
 	AchievementHolder achHolder;
 	std::vector<Emote> emotes;
 	std::vector<Avatar> avatars;
@@ -225,7 +238,9 @@ public:
 
 	LobbyData();
 	~LobbyData();
-	std::string httpRequest(const std::string &url, const std::string &method = "GET", const std::string &data = "", long timeoutMs = 20000L, const std::atomic_bool *cancel = nullptr, const std::string &bearerToken = "");
+	bool hasBackground(uint32_t id) const;
+	ArcadeData &arcadesFor(uint32_t id);
+	std::string httpRequest(const std::string &url, const std::string &method = "GET", const std::string &data = "", long timeoutMs = 20000L, bool useIpv4 = false, const std::atomic_bool *cancel = nullptr, const std::string &bearerToken = "");
 	bool isLocked(const Emote &emote);
 	bool isLocked(const Avatar &avatar);
 	bool isLocked(const Background &background);

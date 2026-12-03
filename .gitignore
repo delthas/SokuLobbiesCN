@@ -1,41 +1,27 @@
-# Prerequisites
-*.d
+# 1. 先忽略所有内容
+*
 
-# Compiled Object files
-*.slo
-*.lo
-*.o
-*.obj
+# 2. 允许指定的目录
+!lib/
+!pkgs/
+!src/
 
-# Precompiled Headers
-*.gch
-*.pch
+# 3. 允许目录内的所有文件（非常重要）
+!lib/**/*
+!pkgs/**/*
+!src/**/*
+!tests/
+!tests/**/*
 
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
+# 4. 允许指定的根目录文件
+!.gitignore
+!.gitmodules
+!CMakeLists.txt
+!LICENSE
+!RunPrivateServer.bat
+!RunServer.bat
+!BuildServerRemote.ps1
 
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
-*.exe
-*.out
-*.app
-
-# CMake build folders
-cmake-build-*
-
-# CLion config files
-.idea
-
-# Placeholder files
-assets/sfxs/se
+# Local private SOCKS credentials must never be committed.
+src/SpectatorSocksMod/SokuSpectatorSocks.ini
+**/__pycache__/
